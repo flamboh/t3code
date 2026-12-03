@@ -13670,11 +13670,12 @@ it.layer(layerTest)("snooze queued runs", (it) => {
       }),
   );
 
-  it.effect.each(["notification", "scheduled-task", "user"] as const)(
-    "a %s message on a snoozed thread keeps the snooze only when automatic",
+  it.effect.each(["notification", "scheduled-task", "other-thread-agent", "user"] as const)(
+    "a %s message on a snoozed thread ends the snooze only when the user sent it",
     (kind) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
         const threadId = ThreadId.make(`snooze-wake:${kind}`);
         const snoozedUntil = "2099-07-25T09:00:00.000Z";
         yield* orchestrator.dispatch({
@@ -13706,8 +13707,12 @@ it.layer(layerTest)("snooze queued runs", (it) => {
           attachments: [],
           modelSelection,
           dispatchMode: { type: "queue_after_active" },
-          createdBy: kind === "notification" ? "agent" : "user",
-          creationSource: kind === "notification" ? "provider" : "web",
+          createdBy: kind === "notification" || kind === "other-thread-agent" ? "agent" : "user",
+          creationSource:
+            kind === "notification" ? "provider" : kind === "other-thread-agent" ? "mcp" : "web",
+          ...(kind === "other-thread-agent"
+            ? { senderThreadId: ThreadId.make("snooze-wake:sender") }
+            : {}),
           ...(kind === "notification"
             ? {
                 notification: {
@@ -13722,11 +13727,16 @@ it.layer(layerTest)("snooze queued runs", (it) => {
             : {}),
         });
         const thread = (yield* orchestrator.getThreadProjection(threadId)).thread;
+        const unsnoozed = (yield* eventSink
+          .readByCommandId({ commandId: CommandId.make(`wake:${threadId}`) })
+          .pipe(Stream.runCollect)).filter((stored) => stored.event.type === "thread.unsnoozed");
         if (kind === "user") {
           assert.isNull(thread.snoozedUntil);
+          assert.lengthOf(unsnoozed, 1);
         } else {
           assert.isNotNull(thread.snoozedUntil);
           assert.equal(DateTime.formatIso(thread.snoozedUntil!), snoozedUntil);
+          assert.lengthOf(unsnoozed, 0);
         }
       }),
   );
