@@ -2948,3 +2948,140 @@ it.effect(
       }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1000, unloads })), Effect.scoped);
     }),
 );
+
+it.effect(
+  "ProviderSessionManagerV2 marks a shared session stopped after its last thread idle-unloads and reopens cleanly",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const unloads = yield* Queue.unbounded<string>();
+      const deferOnce = yield* Ref.make(true);
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const eventStore = yield* EventStore.EventStoreV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const projectId = yield* idAllocator.allocate.project({
+          fixtureName: "provider-session-manager-shared-idle-stop",
+        });
+        const firstThreadId = yield* idAllocator.allocate.thread({
+          fixtureName: "provider-session-manager-shared-idle-stop-a",
+          projectId,
+        });
+        const secondThreadId = yield* idAllocator.allocate.thread({
+          fixtureName: "provider-session-manager-shared-idle-stop-b",
+          projectId,
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: firstThreadId, now }),
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: secondThreadId, now }),
+          ],
+        });
+        const firstProviderThread = makeProviderThread({
+          idAllocator,
+          threadId: firstThreadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-shared-idle-stop",
+        });
+        const runtime = yield* manager.open({
+          threadId: firstThreadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const appThread = (yield* projectionStore.getThreadProjection(firstThreadId)).thread;
+        const runId = idAllocator.derive.run({ threadId: firstThreadId, ordinal: 1 });
+        yield* runtime.resumeThread({
+          providerThread: firstProviderThread,
+          threadId: firstThreadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.startTurn({
+          appThread,
+          threadId: firstThreadId,
+          runId,
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+          rootNodeId: idAllocator.derive.rootNode({ runId }),
+          providerThread: firstProviderThread,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: yield* idAllocator.allocate.message({
+              threadId: firstThreadId,
+              ordinal: 1,
+            }),
+            text: "turn",
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+        const turnEvents = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+        yield* Queue.offer(turnEvents, {
+          type: "turn.terminal",
+          driver: CODEX_DRIVER,
+          providerThreadId: firstProviderThread.id,
+          providerTurnId: idAllocator.derive.providerTurn({
+            driver: CODEX_DRIVER,
+            nativeTurnId: "native-turn-shared-idle-stop",
+          }),
+          runOrdinal: 1,
+          failureItemOrdinal: 1,
+          status: "failed",
+          failure: {
+            class: "usage_limit",
+            message: "Usage limit reached",
+            code: "429",
+            retryable: false,
+          },
+          threadDisposition: "reusable",
+        });
+        yield* TestClock.adjust("1 second");
+        assert.equal(yield* Queue.take(unloads), "unload:native-shared-idle-stop");
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+        yield* TestClock.adjust("1 second");
+        assert.equal(yield* Queue.take(unloads), "close");
+        assert.isFalse(yield* manager.isLive(providerSessionId));
+        assert.deepEqual(yield* projectionStore.getRecoveryThreadIds("runtime"), []);
+        const stored = yield* eventStore.read({ threadId: firstThreadId }).pipe(Stream.runCollect);
+        const stopped = stored.findLast(
+          ({ event }) =>
+            event.type === "provider-session.updated" &&
+            event.payload.id === providerSessionId &&
+            event.payload.status === "stopped",
+        );
+        assert.isDefined(stopped);
+
+        const reopened = yield* manager.open({
+          threadId: secondThreadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.notStrictEqual(reopened, runtime);
+        assert.equal((yield* Ref.get(state)).openCount, 2);
+        assert.deepEqual(yield* projectionStore.getRecoveryThreadIds("runtime"), [secondThreadId]);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1000,
+            unloads,
+            hasPendingBackgroundWork: Ref.getAndSet(deferOnce, false),
+          }),
+        ),
+        Effect.scoped,
+      );
+      yield* effect;
+    }),
+);

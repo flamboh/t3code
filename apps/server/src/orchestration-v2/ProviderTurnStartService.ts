@@ -331,6 +331,16 @@ const outcomeUnknown = (error: unknown): boolean =>
   OUTCOME_UNKNOWN_TAGS.some((tag) => Predicate.isTagged(error, tag)) ||
   (Predicate.hasProperty(error, "cause") && outcomeUnknown(error.cause));
 
+const DEAD_SHARED_SESSION_TAGS = [
+  "CodexAppServerRetiredError",
+  "CodexAppServerProcessExitedError",
+  "CodexAppServerInputStreamEndedError",
+] as const;
+
+const deadSharedSession = (error: unknown): boolean =>
+  DEAD_SHARED_SESSION_TAGS.some((tag) => Predicate.isTagged(error, tag)) ||
+  (Predicate.hasProperty(error, "cause") && deadSharedSession(error.cause));
+
 // An ACP agent that restarted under a loaded thread reloads its session when the turn starts, before
 // any prompt. A failed reload is a failed resume that surfaced after the run began.
 const NATIVE_SESSION_LOAD_METHODS: ReadonlySet<unknown> = new Set([
@@ -2773,7 +2783,8 @@ export const layer: Layer.Layer<
         if (
           resumed._tag === "Failure" &&
           (resumed.failure._tag === "ProviderAdapterThreadInUseError" ||
-            outcomeUnknown(resumed.failure))
+            outcomeUnknown(resumed.failure) ||
+            (input.willRetry === true && deadSharedSession(resumed.failure)))
         ) {
           return yield* loadFromProvider(Effect.fail(resumed.failure));
         }
@@ -3520,6 +3531,44 @@ export const layer: Layer.Layer<
       });
     });
 
+    const failUsageLimitBlocked = Effect.fn("ProviderTurnStartService.failUsageLimitBlocked")(
+      function* (input: {
+        readonly threadId: ThreadId;
+        readonly runId: RunId;
+        readonly blockedUntil: number;
+      }) {
+        const projection = yield* projectionStore.getTurnStartContext(input.threadId, input.runId);
+        const run = projection.runs.find((candidate) => candidate.id === input.runId);
+        if (run === undefined || run.status !== "starting") return;
+        const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
+        const attempt = projection.attempts.find(
+          (candidate) => candidate.id === run.activeAttemptId,
+        );
+        if (rootNode === undefined || attempt === undefined) return;
+        const resetAt = DateTime.formatIso(DateTime.makeUnsafe(input.blockedUntil));
+        yield* writeBeforeStart({
+          run,
+          rootNode,
+          attempt,
+          turnItems: projection.turnItems,
+          signal: "usage-limit-blocked",
+          status: "failed",
+          now: yield* DateTime.now,
+          providerInstanceId: run.providerInstanceId,
+          itemProviderThreadId: run.providerThreadId,
+          item: {
+            type: "error",
+            title: "Usage limit reached",
+            failure: makeProviderFailure({
+              class: "usage_limit",
+              message: `Usage limit reached. Try again at ${resetAt}.`,
+              resetAt,
+            }),
+          },
+        });
+      },
+    );
+
     const startWithWorkspaceLease: ProviderTurnStartServiceV2Shape["start"] = Effect.fn(
       "ProviderTurnStartService.start",
     )(
@@ -3529,8 +3578,6 @@ export const layer: Layer.Layer<
           startingRun = run;
         };
         return yield* Effect.gen(function* () {
-          // Storage cleanup removes worktrees under the same lease. Only startup
-          // holds it; the provider turn runs after it is released.
           const { thread } = yield* projectionStore.getThreadRecords(input.threadId, []);
           let admission;
           if (input.launchSlot && isDelegatedAppThread(thread)) {
@@ -3551,6 +3598,10 @@ export const layer: Layer.Layer<
                 (message) => message.id === run.userMessageId && message.createdBy === "agent",
               )
             ) {
+              const parkOnQuotaHold = yield* serverSettings.getSettings.pipe(
+                Effect.map((settings) => settings.autoResumeLimitedThreads),
+                Effect.orElseSucceed(() => false),
+              );
               admission = yield* launches.acquire(
                 run.providerInstanceId,
                 thread.delegatedFrom?.threadId ?? thread.lineage.parentThreadId ?? thread.id,
@@ -3558,7 +3609,16 @@ export const layer: Layer.Layer<
                 input.launchSlot,
                 run.modelSelection.model,
                 thread.worktreePath === null ? undefined : path.resolve(thread.worktreePath),
+                { parkOnQuotaHold },
               );
+              if (admission.blockedUntil !== undefined) {
+                yield* failUsageLimitBlocked({
+                  threadId: input.threadId,
+                  runId: input.runId,
+                  blockedUntil: admission.blockedUntil,
+                });
+                return;
+              }
             }
           }
           const cwd =
@@ -3566,8 +3626,6 @@ export const layer: Layer.Layer<
             (yield* projects
               .get(thread.projectId, { includeDeleted: true })
               .pipe(Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot)));
-          // Settling a turn a restart cut off, or moving to a compacted session, changes what a
-          // start reads, so it starts again; each can happen once.
           const startAttempt = start(input, captureStartingRun, admission?.valid);
           const startSettled = startAttempt.pipe(
             Effect.filterOrElse(
@@ -3591,7 +3649,6 @@ export const layer: Layer.Layer<
                     ? startSettled
                     : withTurnStartLease(path.resolve(thread.worktreePath), startSettled),
                 );
-          // Keep the checkout's queue position across setup, without holding the git lease.
           let providerTurn = yield* withLease;
           while (
             providerTurn === RETRY_ADMISSION ||
@@ -3599,7 +3656,15 @@ export const layer: Layer.Layer<
           ) {
             if (providerTurn === RETRY_ADMISSION) {
               if (!admission) return;
-              yield* admission.retry;
+              const blockedUntil = yield* admission.retry;
+              if (blockedUntil !== undefined) {
+                yield* failUsageLimitBlocked({
+                  threadId: input.threadId,
+                  runId: input.runId,
+                  blockedUntil,
+                });
+                return;
+              }
             } else if (!(yield* providerTurn.worktreeSetup)) return;
             providerTurn = yield* withLease;
           }

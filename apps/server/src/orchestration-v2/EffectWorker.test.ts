@@ -3,12 +3,16 @@ import {
   CheckpointId,
   CheckpointScopeId,
   CommandId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
   RunAttemptId,
   RunId,
+  type ServerProvider,
   ThreadId,
   TurnItemId,
+  UsageLimitSourceId,
+  type UsageLimitSourceSnapshot,
   VcsProcessExitError,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -20,14 +24,17 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as SqlError from "effect/sql/SqlError";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as DelegateLaunches from "./DelegateLaunches.ts";
@@ -184,6 +191,210 @@ it.effect(
         DelegateLaunches.layer.pipe(Layer.provide(ProviderInstanceRegistry.layerEmpty)),
       ),
     ),
+);
+
+it.effect(
+  "hub-backed delegate quota holds clear on hub refill, foreground success, or fail fast without auto-resume",
+  () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("codex_opad");
+      const driver = ProviderDriverKind.make("codex");
+      const endpoint = "http://opad.test";
+      const model = "gpt-6.1-sol";
+      const now = yield* DateTime.now;
+      const resetAt = DateTime.formatIso(DateTime.add(now, { days: 3 }));
+      const snapshot: ServerProvider = {
+        instanceId,
+        driver,
+        enabled: true,
+        installed: true,
+        version: "0.179.0",
+        status: "ready",
+        auth: { status: "authenticated", type: "customEndpoint", endpoint },
+        checkedAt: DateTime.formatIso(now),
+        models: [{ slug: model, name: model, isCustom: true, capabilities: null }],
+        slashCommands: [],
+        skills: [],
+      };
+      const fakeInstance = {
+        instanceId,
+        driverKind: driver,
+        snapshot: {
+          getSnapshot: Effect.succeed(snapshot),
+          isAwaitingFirstCheck: Effect.succeed(false),
+        },
+      } as unknown as import("@t3tools/provider-core/server/driver").ProviderInstance;
+      const hubChanges = yield* PubSub.unbounded<ReadonlyArray<UsageLimitSourceSnapshot>>();
+      const currentHub = yield* Ref.make<ReadonlyArray<UsageLimitSourceSnapshot>>([
+        {
+          id: UsageLimitSourceId.make("opad"),
+          kind: "cliproxy",
+          label: "opad",
+          origin: endpoint,
+          endpoint,
+          checkedAt: DateTime.formatIso(now),
+          accounts: [
+            {
+              id: "acct-1",
+              driver,
+              usageLimits: {
+                checkedAt: DateTime.formatIso(now),
+                windows: [
+                  {
+                    id: "weekly",
+                    kind: "weekly",
+                    label: "Weekly",
+                    usedPercent: 100,
+                    resetsAt: resetAt,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ]);
+      const testLayer = DelegateLaunches.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.effect(
+              ProviderInstanceRegistry.ProviderInstanceRegistry,
+              Effect.map(PubSub.unbounded<void>(), (changes) =>
+                ProviderInstanceRegistry.ProviderInstanceRegistry.of({
+                  getInstance: (id) => Effect.succeed(id === instanceId ? fakeInstance : undefined),
+                  listInstances: Effect.succeed([fakeInstance]),
+                  listUnavailable: Effect.succeed([]),
+                  streamChanges: Stream.fromPubSub(changes),
+                  subscribeChanges: PubSub.subscribe(changes),
+                }),
+              ),
+            ),
+            Layer.succeed(
+              UsageLimitSources.UsageLimitSources,
+              UsageLimitSources.UsageLimitSources.of({
+                current: Ref.get(currentHub),
+                streamChanges: Stream.fromPubSub(hubChanges),
+                refresh: Effect.void,
+                consumeResetCredit: () => Effect.die("unused"),
+              }),
+            ),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const launches = yield* DelegateLaunches.DelegateLaunches;
+        const context = { timedRetries: new Map<string, number>() };
+        const observeHubLimit = (at: DateTime.Utc) =>
+          launches.observe(
+            instanceId,
+            {
+              id: TurnItemId.make(`limit-${DateTime.toEpochMillis(at)}`),
+              providerThreadId,
+              startedAt: at,
+              status: "failed",
+              updatedAt: at,
+              failure: {
+                class: "usage_limit",
+                code: "responseStreamDisconnected",
+                message: "Usage limit reached: exceeded retry limit, last status: 429",
+                retryable: false,
+                resetAt,
+              },
+            },
+            {
+              ...context,
+              model,
+              rateLimited: true,
+              modelCooldown: { model, resetAt },
+            },
+          );
+        yield* observeHubLimit(now);
+        const slot = { capacity: 1, release: Effect.void };
+        const failFast = yield* launches
+          .acquire(instanceId, threadId, RunAttemptId.make("fail-fast"), slot, model, undefined, {
+            parkOnQuotaHold: false,
+          })
+          .pipe(Effect.scoped);
+        assert.equal(failFast.blockedUntil, Date.parse(resetAt));
+
+        const parked = yield* Deferred.make<void>();
+        const waitingForHub = yield* launches
+          .acquire(
+            instanceId,
+            threadId,
+            RunAttemptId.make("wait-hub"),
+            { capacity: 1, release: Deferred.succeed(parked, undefined) },
+            model,
+            undefined,
+            { parkOnQuotaHold: true },
+          )
+          .pipe(
+            Effect.flatMap((admission) => admission.valid),
+            Effect.scoped,
+            Effect.forkScoped,
+          );
+        yield* Deferred.await(parked);
+        yield* TestClock.adjust("1 minute");
+        const refilledAt = yield* DateTime.now;
+        const refilled: ReadonlyArray<UsageLimitSourceSnapshot> = [
+          {
+            id: UsageLimitSourceId.make("opad"),
+            kind: "cliproxy",
+            label: "opad",
+            origin: endpoint,
+            endpoint,
+            checkedAt: DateTime.formatIso(refilledAt),
+            accounts: [
+              {
+                id: "acct-1",
+                driver,
+                usageLimits: {
+                  checkedAt: DateTime.formatIso(refilledAt),
+                  windows: [
+                    {
+                      id: "weekly",
+                      kind: "weekly",
+                      label: "Weekly",
+                      usedPercent: 10,
+                      resetsAt: resetAt,
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        ];
+        yield* Ref.set(currentHub, refilled);
+        yield* PubSub.publish(hubChanges, refilled);
+        yield* TestClock.adjust("5 seconds");
+        assert.isTrue(yield* Fiber.join(waitingForHub));
+
+        yield* TestClock.adjust("1 second");
+        yield* observeHubLimit(yield* DateTime.now);
+        const parkedForeground = yield* Deferred.make<void>();
+        const waitingForForeground = yield* launches
+          .acquire(
+            instanceId,
+            threadId,
+            RunAttemptId.make("wait-fg"),
+            { capacity: 1, release: Deferred.succeed(parkedForeground, undefined) },
+            model,
+            undefined,
+            { parkOnQuotaHold: true },
+          )
+          .pipe(
+            Effect.flatMap((admission) => admission.valid),
+            Effect.scoped,
+            Effect.forkScoped,
+          );
+        yield* Deferred.await(parkedForeground);
+        yield* launches.finish(RunAttemptId.make("foreground-attempt"), true, {
+          instanceId,
+          model,
+        });
+        yield* TestClock.adjust("5 seconds");
+        assert.isTrue(yield* Fiber.join(waitingForForeground));
+      }).pipe(Effect.provide(testLayer));
+    }),
 );
 
 const lockedIndexMessage =

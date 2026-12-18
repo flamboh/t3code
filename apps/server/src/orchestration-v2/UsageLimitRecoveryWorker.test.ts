@@ -447,4 +447,171 @@ describe("limitRecoveryCommand arming", () => {
         }).pipe(Effect.provide(layerTest));
       }),
   );
+
+  it.effect(
+    "fails a new delegated child immediately with usage_limit when auto-resume is off",
+    () =>
+      Effect.gen(function* () {
+        const driver = ProviderDriverKind.make("claudeAgent");
+        const instanceId = ProviderInstanceId.make("claudeAgent");
+        const modelSelection = { instanceId, model: "claude-test" };
+        const cwd = yield* checkpointWorkspace("task-limit-fail-fast");
+        const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+        const adapter = McpToolkitSupport.makeScriptedProviderAdapter({
+          instanceId,
+          driver,
+          model: modelSelection.model,
+          cwd,
+          capabilities: ClaudeProviderCapabilities,
+          turns,
+        });
+        const base = McpToolkitSupport.makeMcpTestBaseLayer({
+          prefix: "t3-task-limit-fail-fast-",
+          name: "task-limit-fail-fast",
+          adapterRegistry: ProviderAdapterRegistry.layerSingle(adapter),
+          settings: { autoResumeLimitedThreads: false },
+          environmentDescriptor: descriptorOf(
+            EnvironmentId.make("environment:task-limit-fail-fast"),
+            "Task Limit Fail Fast",
+          ),
+        });
+        const layerTest = OrchestratorMcpService.layer.pipe(Layer.provideMerge(base));
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const parentThreadId = ThreadId.make("thread:task-limit-fail-fast-parent");
+          const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+            eventSink
+              .latestSequence()
+              .pipe(
+                Effect.flatMap((afterSequence) =>
+                  orchestrator
+                    .streamDomainEventsFrom(afterSequence)
+                    .pipe(
+                      Stream.filter(predicate),
+                      Stream.take(1),
+                      Stream.runDrain,
+                      Effect.forkScoped,
+                    ),
+                ),
+              );
+          const turnRunning = () =>
+            watch(
+              (event) =>
+                event.type === "provider-turn.updated" && event.payload.status === "running",
+            );
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-parent-ff"),
+            threadId: parentThreadId,
+            projectId: ProjectId.make("project:task-limit-fail-fast"),
+            title: "Parent",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const parentRunning = yield* turnRunning();
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("start-parent-ff"),
+            threadId: parentThreadId,
+            messageId: MessageId.make("message:start-parent-ff"),
+            text: "Delegate work",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* worker.drain();
+          yield* Fiber.join(parentRunning);
+          const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+          const firstChildRunning = yield* turnRunning();
+          const delegation = {
+            type: "delegated_task.request",
+            commandId: CommandId.make("delegate-ff-1"),
+            parentThreadId,
+            parentRunId: parentRun.id,
+            parentNodeId: parentRun.rootNodeId!,
+            task: "First child task",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: "always",
+            createdBy: "agent",
+            creationSource: "mcp",
+          } as const;
+          yield* orchestrator.dispatch(delegation);
+          yield* worker.drain();
+          yield* Fiber.join(firstChildRunning);
+          const firstTask = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
+          const firstChildThreadId = firstTask.childThreadId!;
+          const firstChild = turns.find((entry) => entry.turn.threadId === firstChildThreadId)!;
+          const firstChildTurn = (yield* orchestrator.getThreadProjection(firstChildThreadId))
+            .providerTurns[0]!;
+          const now = yield* DateTime.now;
+          const resetAt = DateTime.formatIso(DateTime.add(now, { hours: 48 }));
+          const firstChildFailed = yield* watch(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === firstChild.turn.runId &&
+              event.payload.status === "failed",
+          );
+          yield* Effect.forEach(
+            [
+              {
+                type: "provider_turn.updated",
+                driver,
+                providerTurn: { ...firstChildTurn, status: "failed", completedAt: now },
+              },
+              {
+                type: "turn.terminal",
+                driver,
+                providerThreadId: firstChildTurn.providerThreadId,
+                providerTurnId: firstChildTurn.id,
+                runOrdinal: firstChild.turn.runOrdinal,
+                failureItemOrdinal: 1,
+                status: "failed",
+                failure: {
+                  class: "usage_limit",
+                  message: "Usage limit reached.",
+                  code: null,
+                  retryable: false,
+                  resetAt,
+                },
+                threadDisposition: "reusable",
+              },
+            ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>,
+            (event) => Queue.offer(firstChild.events, event),
+            { discard: true },
+          );
+          yield* Fiber.join(firstChildFailed);
+          yield* worker.drain();
+
+          yield* orchestrator.dispatch({
+            ...delegation,
+            commandId: CommandId.make("delegate-ff-2"),
+            task: "Blocked child task",
+          });
+          const secondChildThreadId = (yield* orchestrator.getThreadProjection(
+            parentThreadId,
+          )).subagents.find((item) => item.id !== firstTask.id)!.childThreadId!;
+          yield* worker.runOnce({
+            launchSlot: { capacity: 1, release: Effect.void },
+          });
+          const child = yield* orchestrator.getThreadProjection(secondChildThreadId);
+          assert.equal(child.runs[0]?.status, "failed");
+          const errorItem = child.turnItems.find((item) => item.type === "error");
+          assert.isDefined(errorItem);
+          assert.equal(errorItem?.type === "error" ? errorItem.failure.class : null, "usage_limit");
+          assert.equal(errorItem?.type === "error" ? errorItem.failure.resetAt : null, resetAt);
+          assert.lengthOf(turns, 2);
+        }).pipe(Effect.provide(layerTest));
+      }),
+  );
 });
