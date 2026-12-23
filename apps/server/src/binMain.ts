@@ -44,6 +44,9 @@ export async function runCliCommand() {
     enableCliCompileCache();
     const { runAcpMcpCliFastPath } = await import("./mcp/AcpMcpStdioBridge.ts");
     await runAcpMcpCliFastPath(command, process.argv.slice(3));
+  } else if (command === "skills-cli") {
+    const { runSkillsCli } = await import("./cli/skillsCli.ts");
+    await runSkillsCli(process.argv.slice(3));
   } else if (command === "__shell-open") {
     const { runWindowsShellOpenWorker } = await import("./process/windowsShellOpenWorker.ts");
     runWindowsShellOpenWorker();

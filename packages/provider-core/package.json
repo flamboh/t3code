@@ -5,6 +5,7 @@
   "exports": {
     "./client": "./src/client.ts",
     "./modelShortName": "./src/modelShortName.ts",
+    "./server/AgentSkillFolders": "./src/server/AgentSkillFolders.ts",
     "./server/adapterDriver": "./src/server/adapterDriver.ts",
     "./server/attachmentPrompt": "./src/server/attachmentPrompt.ts",
     "./server/promptSuggestion": "./src/server/promptSuggestion.ts",

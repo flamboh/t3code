@@ -81,6 +81,8 @@ export * from "./secretRequest.ts";
 export * from "./agentFeedback.ts";
 export * from "./secretReference.ts";
 export * from "./settingsSecretValue.ts";
+export * from "./skillLibrary.ts";
+export * from "./skills.ts";
 export * from "./clientRpcPermissions.ts";
 
 export * from "./readAloud.ts";

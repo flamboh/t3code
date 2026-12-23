@@ -31,6 +31,7 @@ import type { serveCommand, startCommand } from "./cli/serverCommand.ts";
 import { sharedServerCommandFlags } from "./cli/serverFlags.ts";
 import type { serviceCommand } from "./cli/service.ts";
 import type { servicePreflightCommand } from "./cli/servicePreflight.ts";
+import type { skillsCliCommand } from "./cli/skillsCli.ts";
 import type { speechWorkerCommand } from "./cli/speechWorker.ts";
 import type { sshHelperCommand } from "./cli/sshHelper.ts";
 import type { themeCommand } from "./cli/theme.ts";
@@ -142,6 +143,7 @@ type LoadedCliSubcommand =
   | typeof uninstallCommand
   | typeof serviceLauncherCommand
   | typeof claudeHistoryCommand
+  | typeof skillsCliCommand
   | typeof speechWorkerCommand
   | typeof sshHelperCommand
   | typeof servicePreflightCommand
@@ -179,6 +181,12 @@ function makeSubcommandEntries(
       description: "Call one T3 Code MCP tool from an ACP agent terminal.",
       unlisted: true,
       load: () => import("./cli/acpMcpBridge.ts").then((m) => m.acpMcpCallCommand),
+    },
+    {
+      name: "skills-cli",
+      description: "Run the bundled skills installer.",
+      unlisted: true,
+      load: () => import("./cli/skillsCli.ts").then((m) => m.skillsCliCommand),
     },
     {
       name: "start",
