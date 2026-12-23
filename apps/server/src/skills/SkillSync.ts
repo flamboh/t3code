@@ -539,7 +539,7 @@ const make = Effect.gen(function* () {
               : step.item;
         const problem = yield* runStep(home.environmentId, step).pipe(
           Effect.catchIf(
-            (error) => error.reason !== "sync" && error.reason !== "offline",
+            (error) => !["sync", "offline", "notLinked"].includes(error.reason),
             (error) => Effect.succeed(problemOf(target, "failed", error.message)),
           ),
         );

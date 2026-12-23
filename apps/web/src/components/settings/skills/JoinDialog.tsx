@@ -227,7 +227,8 @@ export function JoinButton({
   const [failure, setFailure] = useState<string | null>(null);
   const [kept, setKept] = useState<ReadonlySet<string>>(new Set());
   const [shared, setShared] = useState<ReadonlySet<ProviderDriverKind>>(new Set());
-  const linked = links.unlinked.length === 0;
+  const [linkGone, setLinkGone] = useState(false);
+  const linked = links.unlinked.length === 0 && !linkGone;
   const look = () =>
     run("look", async () => {
       setFailure(null);
@@ -237,12 +238,14 @@ export function JoinButton({
           setFailure(problem);
           return;
         }
+        setLinkGone(false);
       }
       const outcome = skillCommandOutcome(
         await previewJoin({ environmentId, input: { homeEnvironmentId } }),
         m,
       );
       if (outcome.ok) setPreview(outcome.value);
+      else if (outcome.reason === "notLinked") setLinkGone(true);
       else setFailure(outcome.message);
     });
   const join = async () => {

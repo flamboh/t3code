@@ -80,6 +80,7 @@ export class SkillLibraryError extends Schema.TaggedError<SkillLibraryError>()(
       "io",
       "sync",
       "offline",
+      "notLinked",
     ]),
     message: Schema.String,
   },

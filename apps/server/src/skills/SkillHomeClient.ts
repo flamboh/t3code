@@ -46,6 +46,10 @@ export class SkillHomeClient extends Context.Service<
 >()("t3/skills/SkillHomeClient") {}
 
 const offline = (message: string) => new SkillLibraryError({ reason: "offline", message });
+const notLinked = new SkillLibraryError({
+  reason: "notLinked",
+  message: "This computer is no longer linked to the home computer. Link it again to keep syncing.",
+});
 const syncError = (message: string) => new SkillLibraryError({ reason: "sync", message });
 
 const make = Effect.gen(function* () {
@@ -57,7 +61,11 @@ const make = Effect.gen(function* () {
       .resolve(home)
       .pipe(
         Effect.mapError((error) =>
-          error.reason === "unreachable" ? offline(error.message) : syncError(error.message),
+          error.reason === "unreachable"
+            ? offline(error.message)
+            : error.reason === "unknown_link" || error.reason === "expired"
+              ? notLinked
+              : syncError(error.message),
         ),
       );
     if (resolved.link.access !== "full-access") {
