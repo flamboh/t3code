@@ -83,6 +83,7 @@ const AppliedInstructions = Schema.Struct({
   provider: Schema.String,
   computer: Schema.String,
   previous: Schema.NullOr(SkillRevisionId),
+  previousLink: Schema.NullOr(Schema.String),
 });
 
 export const State = Schema.Struct({
@@ -1022,7 +1023,8 @@ const make = Effect.gen(function* () {
     const previous = Option.isSome(text)
       ? yield* recordTarget(file, text.value)
       : (alreadyShared?.previous ?? null);
-    if (yield* trees.isLink(file)) {
+    const linkTarget = yield* fileSystem.readLink(file).pipe(Effect.option);
+    if (Option.isSome(linkTarget)) {
       yield* fileSystem
         .remove(file)
         .pipe(Effect.mapError(ioError(`${file} could not be replaced.`)));
@@ -1035,7 +1037,12 @@ const make = Effect.gen(function* () {
       ...current,
       targets: {
         ...current.targets,
-        [driver]: { ...parts, previous: alreadyShared?.previous ?? previous },
+        [driver]: {
+          ...parts,
+          previous: alreadyShared === undefined ? previous : alreadyShared.previous,
+          previousLink:
+            alreadyShared === undefined ? Option.getOrNull(linkTarget) : alreadyShared.previousLink,
+        },
       },
     }));
   });
@@ -1048,7 +1055,17 @@ const make = Effect.gen(function* () {
     if (file === undefined || applied === undefined) return;
     const text = yield* readText(file);
     if (Option.isSome(text)) yield* recordTarget(file, text.value);
-    if (applied.previous !== null) {
+    const removeShared = fileSystem
+      .remove(file, { force: true })
+      .pipe(Effect.mapError(ioError(`${file} could not be replaced.`)));
+    if (applied.previousLink !== null) {
+      yield* removeShared;
+      yield* fileSystem
+        .symlink(applied.previousLink, file)
+        .pipe(Effect.mapError(ioError(`${file} could not be linked again.`)));
+    } else if (applied.previous === null) {
+      yield* removeShared;
+    } else {
       const files = yield* history.files(applied.previous);
       const contents = Base64.decode(files[0]?.contents ?? "");
       if (contents._tag === "Success") {

@@ -20,6 +20,7 @@ import {
   type ServerSelfUpdateResult,
   resolveProviderInstanceEnabled,
   shouldRecommendDatabaseCompaction,
+  type SkillsState,
   USAGE_CONTRACT_VERSION,
   UsageSummary,
   type UsageSummaryInput,
@@ -1492,6 +1493,22 @@ export function createServerEnvironmentAtoms<R, E>(
       ).pipe(Atom.withLabel("environment-data:server:workflows:about-everywhere")),
   );
 
+  const skills = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:skills",
+    tag: WS_METHODS.subscribeSkills,
+    idleTtlMs: 30_000,
+  });
+  const skillsVersion = (
+    environmentId: EnvironmentId,
+    read: (state: SkillsState) => string | null | undefined,
+  ) =>
+    Atom.make((get) => {
+      const state = AsyncResult.getOrElse(get(skills({ environmentId, input: {} })), () => null);
+      return state === null ? null : (read(state) ?? null);
+    });
+  const skillHash = (id: string) => (state: SkillsState) =>
+    state.skills.find((skill) => skill.id === id)?.hash;
+
   return {
     configValueAtom,
     skillMentionsAtom,
@@ -1500,22 +1517,28 @@ export function createServerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.serverRunStorageCleanup,
       concurrency: { mode: "singleFlight", key: ({ environmentId }) => environmentId },
     }),
-    skills: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
-      label: "environment-data:skills",
-      tag: WS_METHODS.subscribeSkills,
-      idleTtlMs: 30_000,
-    }),
+    skills,
     skillFile: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:skills:file",
       tag: WS_METHODS.skillsReadFile,
       staleTimeMs: 0,
       idleTtlMs: 60_000,
+      refreshTrigger: ({ environmentId, input: { subject } }) =>
+        subject.kind === "skill" ? skillsVersion(environmentId, skillHash(subject.id)) : undefined,
     }),
     skillHistory: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:skills:history",
       tag: WS_METHODS.skillsHistory,
       staleTimeMs: 0,
       idleTtlMs: 60_000,
+      refreshTrigger: ({ environmentId, input: { subject } }) =>
+        skillsVersion(
+          environmentId,
+          subject.kind === "skill"
+            ? skillHash(subject.id)
+            : (state) =>
+                state.instructions.texts.find(({ part }) => Equal.equals(part, subject.part))?.hash,
+        ),
     }),
     skillUsage: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:skills:usage",

@@ -426,7 +426,18 @@ const make = Effect.gen(function* () {
             ];
       });
       const replaced = history.all().flatMap((entry) =>
-        entry.subject.startsWith("path:") && entry.fileHashes["SKILL.md"] !== undefined
+        entry.subject.startsWith("path:") &&
+        entry.fileHashes["SKILL.md"] !== undefined &&
+        !alive().some(
+          (item) =>
+            item.name === entry.revision.name &&
+            history
+              .list(item.id)
+              .some(
+                ({ revision }) =>
+                  revision.hash === entry.revision.hash && revision.id > entry.revision.id,
+              ),
+        )
           ? [
               {
                 revisionId: entry.revision.id,
