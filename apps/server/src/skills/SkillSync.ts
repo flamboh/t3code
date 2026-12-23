@@ -155,13 +155,13 @@ const make = Effect.gen(function* () {
     store.update((state) => ({
       ...state,
       items: Object.fromEntries(Object.entries(state.items).filter(([key]) => key !== id)),
-      writing: state.writing === id ? null : state.writing,
+      writing: state.writing?.itemId === id ? null : state.writing,
     }));
 
   const setBase = (head: SkillItemHead, local: SkillStore.Local) =>
     store.update((state) => ({
       ...state,
-      writing: state.writing === head.id ? null : state.writing,
+      writing: state.writing?.itemId === head.id ? null : state.writing,
       allowReplace: state.allowReplace.filter((id) => id !== head.id),
       items: {
         ...state.items,
@@ -174,6 +174,19 @@ const make = Effect.gen(function* () {
         },
       },
     }));
+
+  const settleWriting = Effect.fnUntraced(function* (observed: SkillStore.Observation) {
+    const { writing, items } = store.state();
+    if (writing === null) return;
+    const item = items[writing.itemId];
+    const tree = observed.locals.get(writing.itemId)?.tree;
+    const moved =
+      item?.kind === "skill" && item.name !== writing.name
+        ? yield* trees.read(store.locationOf({ kind: "skill", name: writing.name }))
+        : Option.none();
+    if (Option.isSome(moved) || SkillStore.isHalfWritten(writing, tree)) return;
+    yield* store.update((state) => ({ ...state, writing: null }));
+  });
 
   const localHashOf = Effect.fnUntraced(function* (item: SkillStore.Item | undefined) {
     if (item === undefined || item.deleted) return null;
@@ -223,7 +236,18 @@ const make = Effect.gen(function* () {
           for (const occupant of occupants) yield* store.setAside(occupant, head.name);
         }
         if (item !== undefined) {
-          yield* store.update((current) => ({ ...current, writing: head.id }));
+          const before = item.deleted ? Option.none() : yield* store.readLocal(item);
+          const files: Record<string, Array<string | null>> = {};
+          for (const file of Option.isSome(before) ? before.value.tree.files : []) {
+            files[file.path] = [SkillStore.fileMark(file), null];
+          }
+          for (const file of yield* trees.marks(answer.files)) {
+            files[file.path] = [files[file.path]?.[0] ?? null, SkillStore.fileMark(file)];
+          }
+          yield* store.update((current) => ({
+            ...current,
+            writing: { itemId: head.id, name: head.name, hash: head.hash, files },
+          }));
         }
         const local = yield* store.put({
           item: {
@@ -471,13 +495,14 @@ const make = Effect.gen(function* () {
               `${observed.missing.length} skills disappeared from ${store.libraryFolder} at once. Put them back, or confirm that you deleted them.`,
             );
           }
+          yield* settleWriting(observed);
           const state = store.state();
           return planSync({
             items: Object.values(state.items),
             localHashes: new Map([...observed.locals].map(([id, local]) => [id, local.tree.hash])),
             settling: observed.settling,
             manifest,
-            writing: state.writing,
+            writing: state.writing?.itemId ?? null,
             blocked: yield* blockedReasons(manifest),
           });
         }),

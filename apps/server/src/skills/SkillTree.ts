@@ -40,6 +40,9 @@ export class SkillTree extends Context.Service<
   SkillTree,
   {
     readonly textHash: (contents: string) => Effect.Effect<string>;
+    readonly marks: (
+      files: ReadonlyArray<SkillBundleFile>,
+    ) => Effect.Effect<ReadonlyArray<Pick<TreeFile, "path" | "kind" | "executable" | "hash">>>;
     readonly bundleHash: (files: ReadonlyArray<SkillBundleFile>) => Effect.Effect<string>;
     readonly read: (
       root: string,
@@ -233,7 +236,7 @@ const make = Effect.gen(function* () {
       : Effect.succeed(decoded.success);
   };
 
-  const bundleHash: SkillTree["Service"]["bundleHash"] = (files) =>
+  const marks: SkillTree["Service"]["marks"] = (files) =>
     Effect.forEach(files, (file) =>
       (file.link === true
         ? textHash(file.contents)
@@ -249,7 +252,10 @@ const make = Effect.gen(function* () {
           hash,
         })),
       ),
-    ).pipe(Effect.flatMap(treeHash));
+    );
+
+  const bundleHash: SkillTree["Service"]["bundleHash"] = (files) =>
+    marks(files).pipe(Effect.flatMap(treeHash));
 
   const checked = Effect.fnUntraced(function* (files: ReadonlyArray<SkillBundleFile>) {
     const invalid = (message: string) => new SkillLibraryError({ reason: "invalid", message });
@@ -366,7 +372,7 @@ const make = Effect.gen(function* () {
     Effect.mapError(ioFailed("A folder could not be moved.")),
   );
 
-  return SkillTree.of({ textHash, bundleHash, read, bundle, write, move, isLink });
+  return SkillTree.of({ textHash, marks, bundleHash, read, bundle, write, move, isLink });
 });
 
 export const layer = Layer.effect(SkillTree, make);

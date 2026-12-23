@@ -979,6 +979,7 @@ const make = Effect.gen(function* () {
         if (store.state().role === "computer") {
           return yield* fail("sync", "This computer already follows another home computer.");
         }
+        yield* store.linkAll;
         yield* store.update((state) => ({ ...state, role: "home", notice: null }));
         return {};
       }

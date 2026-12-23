@@ -95,7 +95,14 @@ export const State = Schema.Struct({
   conflicts: Schema.Record(Schema.String, Conflict),
   home: Schema.NullOr(Peer),
   movedTo: Schema.NullOr(Peer),
-  writing: Schema.NullOr(SkillItemId),
+  writing: Schema.NullOr(
+    Schema.Struct({
+      itemId: SkillItemId,
+      name: Schema.String,
+      hash: Schema.String,
+      files: Schema.Record(Schema.String, Schema.Array(Schema.NullOr(Schema.String))),
+    }),
+  ),
   allowReplace: Schema.Array(SkillItemId),
   lastSyncedAt: Schema.NullOr(Schema.String),
   notice: Schema.NullOr(Schema.String),
@@ -163,6 +170,21 @@ const joinParts = (parts: ReadonlyArray<string>) => {
   return filled.length === 0 ? "" : `${filled.join("\n\n")}\n`;
 };
 
+export const fileMark = (file: Pick<SkillTree.TreeFile, "hash" | "executable">) =>
+  `${file.hash}${file.executable ? "x" : ""}`;
+
+export function isHalfWritten(
+  writing: NonNullable<State["writing"]>,
+  tree: SkillTree.Tree | undefined,
+): boolean {
+  if (tree?.hash === writing.hash) return false;
+  const found = new Map((tree?.files ?? []).map((file) => [file.path, fileMark(file)]));
+  for (const path of found.keys()) if (writing.files[path] === undefined) return false;
+  return Object.entries(writing.files).every(([path, marks]) =>
+    marks.includes(found.get(path) ?? null),
+  );
+}
+
 export function splitEditedInstructions(
   text: string,
   applied: { readonly shared: string; readonly provider: string; readonly computer: string },
@@ -223,6 +245,7 @@ export class SkillStore extends Context.Service<
       readonly files: ReadonlyArray<SkillBundleFile>;
       readonly reason: SkillRevision["reason"];
     }) => Effect.Effect<Local, SkillLibraryError>;
+    readonly linkAll: Effect.Effect<void, SkillLibraryError>;
     readonly take: (
       item: Item,
       reason: SkillRevision["reason"],
@@ -641,6 +664,14 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const linkAll = Effect.suspend(() =>
+    Effect.forEach(
+      Object.values(state.items).filter((item) => item.kind === "skill" && !item.deleted),
+      (item) => link(item.name),
+      { discard: true },
+    ),
+  );
+
   const libraryNames = Effect.gen(function* () {
     const names = yield* fileSystem
       .readDirectory(libraryFolder)
@@ -682,7 +713,7 @@ const make = Effect.gen(function* () {
       }
       const since = missingSince.get(item.id) ?? at;
       missingSince.set(item.id, since);
-      if (at - since < MISSING_GRACE_MS || state.writing === item.id) settling.add(item.id);
+      if (at - since < MISSING_GRACE_MS || state.writing?.itemId === item.id) settling.add(item.id);
       else gone.push(item);
     }
     const skillCount = alive.filter((item) => item.kind === "skill").length;
@@ -698,7 +729,7 @@ const make = Effect.gen(function* () {
       const local = locals.get(item.id);
       if (local === undefined || local.tree.hash === item.hash) continue;
       yield* backUp(item, local, "editedOutside");
-      if (!authority || state.writing === item.id) continue;
+      if (!authority || state.writing?.itemId === item.id) continue;
       generation += 1;
       bumped = true;
       items[item.id] = {
@@ -740,6 +771,7 @@ const make = Effect.gen(function* () {
         items[id] = item;
         locals.set(id, local.value);
         yield* backUp(item, local.value, "found");
+        if (state.role === "home" && item.kind === "skill") yield* link(item.name);
       }
       const deletedAt = yield* now;
       for (const item of gone) {
@@ -978,6 +1010,7 @@ const make = Effect.gen(function* () {
     occupants,
     setAside,
     put,
+    linkAll,
     take,
     backUp,
     composeInstructions,
