@@ -6,12 +6,16 @@ import {
   ProviderDriverKind,
   SkillId,
   SkillLibraryError,
+  SKILL_SYNC_PROTOCOL,
+  type SkillBundleFile,
+  SkillItemId,
   type SkillsState,
   type SkillSyncCall,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Base64 from "effect/encoding/Base64";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -402,6 +406,73 @@ test(
     const kept = (yield* laptop.state).deleted.find((entry) => entry.replacedAt !== undefined);
     assert.strictEqual(kept?.name, "review");
   }),
+);
+
+test(
+  "a linked computer cannot write outside the library or through a link in it",
+  Effect.gen(function* () {
+    const { home, laptop } = yield* three;
+    yield* home.write(".zshrc", "mine");
+    yield* home.write("work/tool/SKILL.md", skillText("tool", "Checkout."));
+    yield* home.fileSystem.symlink(home.file("work/tool"), home.file(".agents/skills/tool"));
+    yield* joinAll(home, laptop);
+    const trees = yield* SkillTree.SkillTree;
+    const file = (path: string, contents: string) => ({
+      path,
+      contents: Base64.encode(contents),
+      executable: false,
+    });
+    const link = (path: string, contents: string) => ({
+      path,
+      contents,
+      executable: false,
+      link: true as const,
+    });
+    const push = Effect.fnUntraced(function* (name: string, files: ReadonlyArray<SkillBundleFile>) {
+      return yield* Context.get(home.services, SkillLibrary.SkillLibrary).answer({
+        protocol: SKILL_SYNC_PROTOCOL,
+        environmentId: EnvironmentId.make("laptop"),
+        label: "laptop",
+        call: "push",
+        baseRevision: 0,
+        files,
+        item: {
+          id: SkillItemId.make(`pushed-${name}`),
+          kind: "skill",
+          name,
+          revision: 0,
+          hash: yield* trees.bundleHash(files),
+          deleted: false,
+          scripts: false,
+          source: null,
+        },
+      });
+    });
+    const answers = [
+      yield* push("one", [
+        link("p/q/up", "../.."),
+        link("out", "p/q/up/../../../.zshrc"),
+        file("SKILL.md", "x"),
+      ]),
+      yield* push("two", [file("SKILL.md", "x"), file(".GIT/config", "x")]),
+      yield* push("../../three", [file("SKILL.md", "x")]),
+      yield* push("four", [link("SKILL.md", "../../../.zshrc")]),
+    ];
+    assert.deepStrictEqual(
+      answers.map((answer) => answer.answer),
+      ["refused", "refused", "refused", "refused"],
+    );
+    assert.strictEqual(yield* home.read(".zshrc"), "mine");
+
+    yield* save(laptop, "tool", skillText("tool", "From the laptop."));
+    yield* until(home, ({ sync }) =>
+      Effect.succeed(
+        sync.role === "home" &&
+          sync.computers[0]?.problems.some((problem) => problem.state === "failed") === true,
+      ),
+    );
+    assert.strictEqual(yield* home.read("work/tool/SKILL.md"), skillText("tool", "Checkout."));
+  }).pipe(Effect.provide(SkillTree.layer)),
 );
 
 test(

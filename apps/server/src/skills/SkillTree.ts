@@ -7,6 +7,7 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Base64 from "effect/encoding/Base64";
 import * as Hex from "effect/encoding/Hex";
@@ -31,6 +32,8 @@ export interface Tree {
 }
 
 const SKIPPED_NAMES = new Set([".git", "node_modules", ".DS_Store", "__pycache__"]);
+const isSkippedName = (name: string) =>
+  [...SKIPPED_NAMES].some((skipped) => skipped.toLowerCase() === name.toLowerCase());
 const TEMP_SUFFIX = ".t3-part";
 const MAX_CACHED_HASHES = 20_000;
 
@@ -66,6 +69,7 @@ const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const crypto = yield* Digest.Digest;
+  const random = yield* SecureRandom.SecureRandom;
   const windows = (yield* HostProcess.Platform) === "win32";
   const hashes = new Map<string, { readonly stamp: string; readonly hash: string }>();
 
@@ -104,7 +108,7 @@ const make = Effect.gen(function* () {
         const relative = pending.shift()!;
         const names = yield* fileSystem.readDirectory(path.join(root, relative));
         for (const name of names.toSorted()) {
-          if (SKIPPED_NAMES.has(name) || name.endsWith(TEMP_SUFFIX)) continue;
+          if (isSkippedName(name) || name.endsWith(TEMP_SUFFIX)) continue;
           const childPath = relative === "" ? name : `${relative}/${name}`;
           const absolute = path.join(root, childPath);
           const link = yield* linkTarget(absolute);
@@ -186,6 +190,20 @@ const make = Effect.gen(function* () {
     return true;
   };
 
+  const crossesLink = (file: string, target: string, links: ReadonlySet<string>) => {
+    const stack = file.split("/").slice(0, -1);
+    const parts = target.replaceAll("\\", "/").split("/");
+    return parts.some((part, index) => {
+      if (part === "" || part === ".") return false;
+      if (part === "..") {
+        stack.pop();
+        return false;
+      }
+      stack.push(part);
+      return index < parts.length - 1 && links.has(stack.join("/").toLowerCase());
+    });
+  };
+
   const bundle: SkillTree["Service"]["bundle"] = Effect.fn("SkillTree.bundle")(
     function* (root, tree) {
       if (tree.truncated) {
@@ -261,7 +279,10 @@ const make = Effect.gen(function* () {
     const invalid = (message: string) => new SkillLibraryError({ reason: "invalid", message });
     if (files.length > MAX_SKILL_BUNDLE_FILES) return yield* invalid("Too many files.");
     const seen = new Set<string>();
-    const links = files.filter((file) => file.link === true).map((file) => `${file.path}/`);
+    const linkPaths = new Set(
+      files.filter((file) => file.link === true).map((file) => file.path.toLowerCase()),
+    );
+    const links = [...linkPaths].map((link) => `${link}/`);
     let bytes = 0;
     const contents = new Map<string, Uint8Array>();
     for (const file of files) {
@@ -270,15 +291,25 @@ const make = Effect.gen(function* () {
         path.isAbsolute(file.path) ||
         file.path.includes("\\") ||
         file.path.includes("\0") ||
-        parts.some((part) => part === "" || part === "." || part === ".." || part === ".git") ||
-        links.some((link) => file.path.startsWith(link)) ||
+        parts.some(
+          (part) =>
+            part === "" ||
+            part === "." ||
+            part === ".." ||
+            isSkippedName(part) ||
+            part.toLowerCase().endsWith(TEMP_SUFFIX),
+        ) ||
+        links.some((link) => file.path.toLowerCase().startsWith(link)) ||
         seen.has(file.path.toLowerCase())
       ) {
         return yield* invalid(`${file.path} is not a safe path inside a skill.`);
       }
       seen.add(file.path.toLowerCase());
       if (file.link === true) {
-        if (!staysInside(file.path, file.contents)) {
+        if (
+          !staysInside(file.path, file.contents) ||
+          crossesLink(file.path, file.contents, linkPaths)
+        ) {
           return yield* invalid(`${file.path} links to something outside the skill's folder.`);
         }
         continue;
@@ -339,8 +370,9 @@ const make = Effect.gen(function* () {
         ) {
           continue;
         }
-        const temporary = `${absolute}${TEMP_SUFFIX}`;
-        yield* fileSystem.writeFile(temporary, bytes);
+        const suffix = Hex.encode(yield* random.randomBytes(8).pipe(Effect.orDie));
+        const temporary = `${absolute}.${suffix}${TEMP_SUFFIX}`;
+        yield* fileSystem.writeFile(temporary, bytes, { flag: "wx" });
         yield* fileSystem.chmod(temporary, file.executable ? 0o755 : 0o644);
         yield* fileSystem.rename(temporary, absolute);
       }

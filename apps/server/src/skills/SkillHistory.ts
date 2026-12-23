@@ -105,7 +105,8 @@ const make = Effect.gen(function* () {
     left.revision.id < right.revision.id ? 1 : left.revision.id > right.revision.id ? -1 : 0;
   let revisions = loaded.flatMap(Option.toArray).toSorted(newestFirst);
 
-  let lastStamp = 0;
+  const stampOf = (entry: StoredRevision) => Number(entry.revision.id.slice(0, 15)) || 0;
+  let lastStamp = revisions.reduce((latest, entry) => Math.max(latest, stampOf(entry)), 0);
   const newId = Effect.gen(function* () {
     const now = yield* DateTime.now;
     lastStamp = Math.max(lastStamp + 1, DateTime.toEpochMillis(now));
@@ -154,10 +155,11 @@ const make = Effect.gen(function* () {
         contents,
       }),
     );
+    lastStamp = Math.max(lastStamp, stampOf(stored));
     revisions = [stored, ...revisions].toSorted(newestFirst);
     const extra = list(stored.subject)
       .slice(MAX_REVISIONS_PER_SUBJECT)
-      .filter((entry) => !pinned.has(entry.revision.id));
+      .filter((entry) => entry !== stored && !pinned.has(entry.revision.id));
     for (const old of extra) {
       yield* fileSystem
         .remove(path.join(root, old.revision.id), { recursive: true })

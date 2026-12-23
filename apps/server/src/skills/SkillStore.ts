@@ -103,6 +103,10 @@ export const State = Schema.Struct({
       files: Schema.Record(Schema.String, Schema.Array(Schema.NullOr(Schema.String))),
     }),
   ),
+  renaming: Schema.NullOr(
+    Schema.Struct({ itemId: SkillItemId, from: Schema.String, to: Schema.String }),
+  ),
+  notOwned: Schema.Array(Schema.String),
   allowReplace: Schema.Array(SkillItemId),
   lastSyncedAt: Schema.NullOr(Schema.String),
   notice: Schema.NullOr(Schema.String),
@@ -117,6 +121,13 @@ const encodeState = Schema.encodeEffect(Schema.fromJsonString(State));
 export const INSTRUCTIONS_FILE = "AGENTS.md";
 const MISSING_GRACE_MS = 10_000;
 const MASS_MISSING_MIN = 3;
+
+interface PutInput {
+  readonly item: Item;
+  readonly previousName?: string;
+  readonly files: ReadonlyArray<SkillBundleFile>;
+  readonly reason: SkillRevision["reason"];
+}
 
 export interface Occupant {
   readonly path: string;
@@ -239,12 +250,7 @@ export class SkillStore extends Context.Service<
       includeLibrary: boolean,
     ) => Effect.Effect<ReadonlyArray<Occupant>>;
     readonly setAside: (occupant: Occupant, name: string) => Effect.Effect<void, SkillLibraryError>;
-    readonly put: (input: {
-      readonly item: Item;
-      readonly previousName?: string;
-      readonly files: ReadonlyArray<SkillBundleFile>;
-      readonly reason: SkillRevision["reason"];
-    }) => Effect.Effect<Local, SkillLibraryError>;
+    readonly put: (input: PutInput) => Effect.Effect<Local, SkillLibraryError>;
     readonly linkAll: Effect.Effect<void, SkillLibraryError>;
     readonly take: (
       item: Item,
@@ -269,9 +275,12 @@ export class SkillStore extends Context.Service<
         readonly status: "notShared" | "current" | "behind" | "editedElsewhere";
         readonly contents: string | null;
         readonly linkTarget?: string;
-      }>
+      }>,
+      SkillLibraryError
     >;
-    readonly readText: (path: string) => Effect.Effect<Option.Option<string>>;
+    readonly readText: (path: string) => Effect.Effect<Option.Option<string>, SkillLibraryError>;
+    readonly libraryNames: Effect.Effect<ReadonlyArray<string>>;
+    readonly placeFolder: (item: Item, from: string) => Effect.Effect<Local, SkillLibraryError>;
   }
 >()("t3/skills/SkillStore") {}
 
@@ -325,6 +334,8 @@ const make = Effect.gen(function* () {
     home: null,
     movedTo: null,
     writing: null,
+    renaming: null,
+    notOwned: [],
     allowReplace: [],
     lastSyncedAt: null,
     notice:
@@ -383,7 +394,15 @@ const make = Effect.gen(function* () {
     return path.join(agentsFolder, INSTRUCTIONS_FILE);
   };
 
-  const readText = (file: string) => fileSystem.readFileString(file).pipe(Effect.option);
+  const readText = (file: string) =>
+    fileSystem.readFileString(file).pipe(
+      Effect.asSome,
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.succeedNone,
+      ),
+      Effect.mapError(ioError(`${file} could not be read.`)),
+    );
 
   const countWords = (text: string) => text.split(/\s+/).filter((word) => word !== "").length;
 
@@ -508,6 +527,17 @@ const make = Effect.gen(function* () {
 
   const setAside: SkillStore["Service"]["setAside"] = Effect.fn("SkillStore.setAside")(
     function* (occupant, name) {
+      if (!occupant.link) {
+        const info = yield* fileSystem
+          .stat(occupant.path)
+          .pipe(Effect.mapError(ioError(`${occupant.path} could not be read.`)));
+        if (info.type !== "Directory") {
+          return yield* new SkillLibraryError({
+            reason: "exists",
+            message: `${occupant.path} is a file, not a skill. Move it away first.`,
+          });
+        }
+      }
       if (!occupant.broken) {
         const tree = yield* trees.read(occupant.path);
         if (Option.isSome(tree)) {
@@ -574,61 +604,102 @@ const make = Effect.gen(function* () {
     }
   });
 
-  const put: SkillStore["Service"]["put"] = Effect.fn("SkillStore.put")(function* (input) {
-    const { item } = input;
-    const location = locationOf(item);
-    if (item.kind === "instructions") {
-      const before = yield* readLocal(item);
-      if (Option.isSome(before)) yield* backUp(item, before.value, "replaced");
-      const bytes = Base64.decode(input.files[0]?.contents ?? "");
-      if (input.files.length !== 1 || bytes._tag === "Failure") {
-        return yield* new SkillLibraryError({
-          reason: "invalid",
-          message: "The instructions are damaged.",
-        });
-      }
-      yield* save(
-        writeFileStringAtomically({
-          filePath: location,
-          contents: new TextDecoder().decode(bytes.success),
-        }),
-        "The instructions could not be saved.",
-      );
-    } else {
-      const previousName = input.previousName ?? item.name;
-      if (previousName !== item.name) {
-        const previous = path.join(libraryFolder, previousName);
-        if ((yield* present(previous)) !== undefined) {
-          yield* trees.move(previous, location);
-        }
-        yield* unlink(previousName);
-      }
-      const before = yield* readLocal(item);
-      if (Option.isSome(before)) {
-        const kept = yield* backUp(item, before.value, "replaced");
-        if (Option.isNone(kept)) {
-          return yield* new SkillLibraryError({
-            reason: "invalid",
-            message: `${item.name} is too large to back up, so it was not replaced.`,
-          });
-        }
-      }
-      yield* trees.write(location, Option.getOrUndefined(before)?.tree, input.files);
-      yield* link(item.name);
-    }
+  const finishPut = Effect.fnUntraced(function* (input: PutInput) {
     const local = yield* readLocal({
-      ...item,
+      ...input.item,
       executables: input.files.filter((file) => file.executable).map((file) => file.path),
     });
     if (Option.isNone(local)) {
       return yield* new SkillLibraryError({
         reason: "io",
-        message: `${item.name} is missing right after it was saved.`,
+        message: `${input.item.name} is missing right after it was saved.`,
       });
     }
-    yield* backUp(item, local.value, input.reason);
+    yield* backUp(input.item, local.value, input.reason);
     return local.value;
   });
+
+  const writeSkill = Effect.fnUntraced(function* (input: PutInput) {
+    const { item } = input;
+    const before = yield* readLocal(item);
+    if (Option.isSome(before)) {
+      const kept = yield* backUp(item, before.value, "replaced");
+      if (Option.isNone(kept)) {
+        return yield* new SkillLibraryError({
+          reason: "invalid",
+          message: `${item.name} can't be backed up, so it was not replaced. It is too large or links to something outside its folder.`,
+        });
+      }
+    }
+    yield* trees.write(locationOf(item), Option.getOrUndefined(before)?.tree, input.files);
+    yield* link(item.name);
+    return yield* finishPut(input);
+  });
+
+  const writeInstructions = Effect.fnUntraced(function* (input: PutInput) {
+    const before = yield* readLocal(input.item);
+    if (Option.isSome(before)) yield* backUp(input.item, before.value, "replaced");
+    const bytes = Base64.decode(input.files[0]?.contents ?? "");
+    if (input.files.length !== 1 || bytes._tag === "Failure") {
+      return yield* new SkillLibraryError({
+        reason: "invalid",
+        message: "The instructions are damaged.",
+      });
+    }
+    yield* save(
+      writeFileStringAtomically({
+        filePath: locationOf(input.item),
+        contents: new TextDecoder().decode(bytes.success),
+      }),
+      "The instructions could not be saved.",
+    );
+    return yield* finishPut(input);
+  });
+
+  const put: SkillStore["Service"]["put"] = Effect.fn("SkillStore.put")(function* (input) {
+    const { item } = input;
+    if (item.kind === "instructions") return yield* writeInstructions(input);
+    const previousName = input.previousName ?? item.name;
+    const previous = path.join(libraryFolder, previousName);
+    if (previousName === item.name || (yield* present(previous)) === undefined) {
+      return yield* writeSkill(input);
+    }
+    const location = locationOf(item);
+    yield* update((current) => ({
+      ...current,
+      renaming: { itemId: item.id, from: previousName, to: item.name },
+    }));
+    yield* trees.move(previous, location);
+    const local = yield* writeSkill(input).pipe(
+      Effect.onError(() =>
+        trees
+          .move(location, previous)
+          .pipe(
+            Effect.andThen(update((current) => ({ ...current, renaming: null }))),
+            Effect.ignore,
+          ),
+      ),
+    );
+    yield* unlink(previousName);
+    return local;
+  });
+
+  const placeFolder: SkillStore["Service"]["placeFolder"] = Effect.fn("SkillStore.placeFolder")(
+    function* (item, from) {
+      const location = locationOf(item);
+      if ((yield* present(location)) !== undefined) {
+        return yield* new SkillLibraryError({
+          reason: "exists",
+          message: `There is already something at ${location}.`,
+        });
+      }
+      yield* fileSystem
+        .copy(from, location, { preserveTimestamps: true })
+        .pipe(Effect.mapError(ioError(`${item.name} could not be restored.`)));
+      yield* link(item.name);
+      return yield* finishPut({ item, files: [], reason: "restored" });
+    },
+  );
 
   const take: SkillStore["Service"]["take"] = Effect.fn("SkillStore.take")(
     function* (item, reason) {
@@ -672,7 +743,7 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  const libraryNames = Effect.gen(function* () {
+  const libraryNames: Effect.Effect<ReadonlyArray<string>> = Effect.gen(function* () {
     const names = yield* fileSystem
       .readDirectory(libraryFolder)
       .pipe(Effect.orElseSucceed((): Array<string> => []));
@@ -697,7 +768,34 @@ const make = Effect.gen(function* () {
     return keys.filter((key) => partOfKey(key) !== undefined);
   });
 
+  const settleRename = Effect.gen(function* () {
+    const { renaming, items } = state;
+    if (renaming === null) return;
+    const item = items[renaming.itemId];
+    const moved =
+      item !== undefined &&
+      !item.deleted &&
+      item.name === renaming.from &&
+      (yield* present(path.join(libraryFolder, renaming.from))) === undefined &&
+      (yield* present(path.join(libraryFolder, renaming.to))) !== undefined;
+    yield* update((current) => ({
+      ...current,
+      renaming: null,
+      items: moved
+        ? {
+            ...current.items,
+            [item.id]: {
+              ...item,
+              name: renaming.to,
+              hash: current.role === "computer" ? item.hash : "renamed",
+            },
+          }
+        : current.items,
+    }));
+  });
+
   const observe: SkillStore["Service"]["observe"] = Effect.gen(function* () {
+    yield* settleRename;
     const locals = new Map<string, Local>();
     const settling = new Set<string>();
     const at = yield* Clock.currentTimeMillis;
@@ -705,10 +803,18 @@ const make = Effect.gen(function* () {
     const alive = Object.values(state.items).filter((item) => !item.deleted);
     const gone: Array<Item> = [];
     for (const item of alive) {
-      const local = yield* readLocal(item);
-      if (Option.isSome(local)) {
-        locals.set(item.id, local.value);
+      const read = yield* readLocal(item).pipe(Effect.result);
+      if (read._tag === "Failure") {
+        settling.add(item.id);
+        continue;
+      }
+      if (Option.isSome(read.success)) {
+        locals.set(item.id, read.success.value);
         missingSince.delete(item.id);
+        continue;
+      }
+      if (yield* trees.isLink(locationOf(item))) {
+        settling.add(item.id);
         continue;
       }
       const since = missingSince.get(item.id) ?? at;
@@ -718,7 +824,9 @@ const make = Effect.gen(function* () {
     }
     const skillCount = alive.filter((item) => item.kind === "skill").length;
     const goneSkills = gone.filter((item) => item.kind === "skill");
-    const mass = goneSkills.length >= MASS_MISSING_MIN && goneSkills.length * 2 > skillCount;
+    const mass =
+      (goneSkills.length > 0 && goneSkills.length === skillCount) ||
+      (goneSkills.length >= MASS_MISSING_MIN && goneSkills.length * 2 > skillCount);
     if (mass) for (const item of goneSkills) settling.add(item.id);
     const missing = mass ? goneSkills.map((item) => item.name) : [];
 
@@ -743,11 +851,15 @@ const make = Effect.gen(function* () {
     if (authority) {
       const known = new Set(alive.map((item) => `${item.kind}:${item.name}`));
       const found = [
-        ...(yield* libraryNames).map((name) => ({ kind: "skill" as const, name })),
+        ...(yield* libraryNames)
+          .filter((name) => !state.notOwned.includes(name))
+          .map((name) => ({ kind: "skill" as const, name })),
         ...(yield* instructionKeys).map((name) => ({ kind: "instructions" as const, name })),
       ].filter((entry) => !known.has(`${entry.kind}:${entry.name}`));
       for (const entry of found) {
-        const local = yield* readLocal({ ...entry, executables: [] });
+        const local = yield* readLocal({ ...entry, executables: [] }).pipe(
+          Effect.orElseSucceed(() => Option.none()),
+        );
         if (Option.isNone(local)) continue;
         generation += 1;
         bumped = true;
@@ -1010,6 +1122,7 @@ const make = Effect.gen(function* () {
     occupants,
     setAside,
     put,
+    placeFolder,
     linkAll,
     take,
     backUp,
@@ -1018,6 +1131,7 @@ const make = Effect.gen(function* () {
     unshareInstructions,
     instructionTargets,
     readText,
+    libraryNames,
   });
 });
 

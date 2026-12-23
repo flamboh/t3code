@@ -5,10 +5,12 @@ import {
   SkillSyncAnswer,
   SkillSyncCall,
 } from "@t3tools/contracts";
+import * as ByteSize from "effect/ByteSize";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -71,7 +73,11 @@ const callRoute = HttpRouter.add(
       return refusal(413, "too_large");
     }
     const library = yield* SkillLibrary.SkillLibrary;
-    const call = yield* admitted.request.text.pipe(Effect.flatMap(decodeCall), Effect.option);
+    const call = yield* admitted.request.text.pipe(
+      Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(MAX_CALL_BYTES)),
+      Effect.flatMap(decodeCall),
+      Effect.option,
+    );
     if (call._tag === "None") return refusal(400, "invalid_request");
     const answer = yield* library
       .answer(call.value)

@@ -64,6 +64,11 @@ export class SkillSync extends Context.Service<
   }
 >()("t3/skills/SkillSync") {}
 
+const isUsableHead = (head: SkillItemHead) =>
+  head.kind === "skill"
+    ? SkillStore.isSafeSkillFolder(head.name)
+    : SkillStore.partOfKey(head.name) !== undefined && head.id === `instructions:${head.name}`;
+
 const syncError = (message: string) => new SkillLibraryError({ reason: "sync", message });
 
 type Payload<Call extends SkillSyncCall> = Call extends unknown
@@ -108,7 +113,8 @@ const make = Effect.gen(function* () {
     const blocked = new Map<string, string>();
     for (const head of manifest.items) {
       if (head.deleted) continue;
-      const item = state.items[head.id];
+      const tracked = state.items[head.id];
+      const item = tracked?.deleted === true ? undefined : tracked;
       if (head.kind === "instructions") {
         if (item !== undefined || state.allowReplace.includes(head.id)) continue;
         if (SkillStore.partOfKey(head.name) === undefined) {
@@ -126,7 +132,7 @@ const make = Effect.gen(function* () {
         continue;
       }
       if (item !== undefined && item.name === head.name) {
-        if (!item.deleted && (yield* trees.isLink(store.locationOf(item)))) {
+        if (yield* trees.isLink(store.locationOf(item))) {
           blocked.set(head.id, `${store.locationOf(item)} is now a link to another folder.`);
         }
         continue;
@@ -216,13 +222,21 @@ const make = Effect.gen(function* () {
     if (answer.answer !== "item") return yield* unexpected(answer);
     const head = answer.item;
     if (head.deleted) return undefined;
+    if (head.id !== step.head.id || !isUsableHead(head) || head.kind !== step.head.kind) {
+      return problemOf(
+        step.head,
+        "failed",
+        "The home computer sent a name this computer can't use.",
+      );
+    }
     if ((yield* trees.bundleHash(answer.files)) !== head.hash) {
       return problemOf(head, "failed", "It arrived damaged.");
     }
     return yield* store.locked(
       Effect.gen(function* () {
         const state = store.state();
-        const item = state.items[head.id];
+        const tracked = state.items[head.id];
+        const item = tracked?.deleted === true ? undefined : tracked;
         if ((yield* localHashOf(item)) !== step.localHash) return problemOf(head, "waiting");
         if (head.kind === "skill" && item?.name !== head.name) {
           const occupants = yield* occupantsToMove(head);
@@ -236,7 +250,7 @@ const make = Effect.gen(function* () {
           for (const occupant of occupants) yield* store.setAside(occupant, head.name);
         }
         if (item !== undefined) {
-          const before = item.deleted ? Option.none() : yield* store.readLocal(item);
+          const before = yield* store.readLocal(item);
           const files: Record<string, Array<string | null>> = {};
           for (const file of Option.isSome(before) ? before.value.tree.files : []) {
             files[file.path] = [SkillStore.fileMark(file), null];
@@ -378,12 +392,18 @@ const make = Effect.gen(function* () {
   const finishTakeover = (handover: SkillLibraryHandover, previous: SkillStore.State["home"]) =>
     store.locked(
       Effect.gen(function* () {
+        if (!handover.items.every(isUsableHead)) {
+          return yield* syncError("The home computer sent names this computer can't use.");
+        }
+        const owned = new Set(handover.items.flatMap((head) => (head.deleted ? [] : [head.name])));
+        const notOwned = (yield* store.libraryNames).filter((name) => !owned.has(name));
         const others = [...handover.computers, ...(previous === null ? [] : [previous])].filter(
           (computer) => computer.environmentId !== store.environmentId,
         );
         yield* store.update((state) => ({
           ...state,
           role: "home",
+          notOwned,
           libraryId: handover.libraryId,
           generation: Math.max(handover.generation, state.generation),
           home: null,
@@ -428,6 +448,7 @@ const make = Effect.gen(function* () {
         yield* store.update((state) => ({
           ...state,
           role: "off",
+          notOwned: [],
           libraryId,
           home: null,
           movedTo: null,

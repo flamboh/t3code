@@ -260,6 +260,7 @@ export const SkillsChangeInput = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("shareInstructions"), driver: ProviderDriverKind }),
   Schema.Struct({ kind: Schema.Literal("unshareInstructions"), driver: ProviderDriverKind }),
   Schema.Struct({ kind: Schema.Literal("addToLibrary"), id: SkillId }),
+  Schema.Struct({ kind: Schema.Literal("copyLinkIntoLibrary"), id: SkillId }),
   Schema.Struct({ kind: Schema.Literal("restoreMissing") }),
   Schema.Struct({ kind: Schema.Literal("acceptMissing") }),
   Schema.Struct({ kind: Schema.Literal("becomeHome") }),

@@ -622,7 +622,13 @@ const make = Effect.gen(function* () {
     item: SkillStore.Item,
     edit: Effect.Effect<void, SkillLibraryError>,
   ) {
-    yield* store.backUp(item, yield* currentLocal(item), "editedOutside");
+    const kept = yield* store.backUp(item, yield* currentLocal(item), "editedOutside");
+    if (Option.isNone(kept)) {
+      return yield* fail(
+        "invalid",
+        `T3 Code can't keep earlier versions of ${item.name}, so it can't be edited here. It is too large or links to something outside its folder.`,
+      );
+    }
     yield* edit;
     const local = yield* currentLocal(item);
     yield* store.backUp(item, local, "edited");
@@ -797,6 +803,10 @@ const make = Effect.gen(function* () {
     }
     const local = yield* store.put({ item, files, reason: "created" });
     yield* commit(item, local);
+    yield* store.update((state) => ({
+      ...state,
+      notOwned: state.notOwned.filter((name) => name !== item.name),
+    }));
     return SkillId.make(store.locationOf(item));
   });
 
@@ -897,8 +907,26 @@ const make = Effect.gen(function* () {
         ) {
           return yield* fail("invalid", "That version is not a skill.");
         }
-        const files = yield* history.files(input.revisionId);
-        const item = yield* restoreFiles(stored.subject, stored.revision.name, files, "restored");
+        const gone = store.state().items[stored.subject];
+        const files = yield* history.files(input.revisionId).pipe(
+          Effect.asSome,
+          Effect.catchIf(
+            (error) => error.reason === "invalid" && gone?.deleted === true,
+            () => Effect.succeedNone,
+          ),
+        );
+        if (Option.isNone(files) && gone !== undefined) {
+          yield* requireFree(gone.name, gone.id);
+          const local = yield* store.placeFolder(gone, history.folder(input.revisionId));
+          yield* commit(gone, local);
+          return { id: SkillId.make(store.locationOf(gone)) };
+        }
+        const item = yield* restoreFiles(
+          stored.subject,
+          stored.revision.name,
+          Option.getOrElse(files, () => []),
+          "restored",
+        );
         return item.kind === "skill" ? { id: SkillId.make(store.locationOf(item)) } : {};
       }
       case "keepOnlyCopy": {
@@ -908,6 +936,19 @@ const make = Effect.gen(function* () {
           yield* store.setAside(occupant, item.name);
         }
         yield* editFiles(item, Effect.void);
+        return { id: input.id };
+      }
+      case "copyLinkIntoLibrary": {
+        const item = yield* requireItem(input.id);
+        const location = store.locationOf(item);
+        if (!(yield* trees.isLink(location))) return { id: input.id };
+        const local = yield* currentLocal(item);
+        const files = yield* store.bundleOf(item, local.tree);
+        yield* store.backUp(item, local, "editedOutside");
+        yield* fileSystem
+          .remove(location)
+          .pipe(Effect.mapError(() => fail("io", `${location} could not be replaced.`)));
+        yield* commit(item, yield* store.put({ item, files, reason: "edited" }));
         return { id: input.id };
       }
       case "addToLibrary": {
@@ -1126,7 +1167,8 @@ const make = Effect.gen(function* () {
     const existing = alive().find((item) => item.kind === "skill" && item.name === name);
     const occupants = yield* store.occupants(name, existing === undefined);
     const agreed = input.replace.includes(skill.name) || input.replace.includes(name);
-    const differs = existing !== undefined && existing.hash !== tree.value.hash;
+    const current = existing === undefined ? Option.none() : yield* store.readLocal(existing);
+    const differs = Option.isSome(current) && current.value.tree.hash !== tree.value.hash;
     if ((differs || occupants.length > 0) && !agreed) return { name: skill.name, status: "exists" };
     for (const occupant of occupants) yield* store.setAside(occupant, name);
     const item = existing ?? (yield* freshItem(name, null));
@@ -1273,6 +1315,17 @@ const make = Effect.gen(function* () {
       return { answer: "accepted", item: headOf(head) };
     }
     if (call.baseRevision === head.revision) {
+      if (
+        !incoming.deleted &&
+        head.kind === "skill" &&
+        !head.deleted &&
+        (yield* trees.isLink(store.locationOf(head)))
+      ) {
+        return refused(
+          "invalid",
+          `On ${yield* store.label}, ${head.name} is a link to a folder outside the library. Edit it there, or copy it into the library first.`,
+        );
+      }
       if (incoming.deleted) {
         yield* store.take(head, "deleted");
         yield* commit(head, null);
