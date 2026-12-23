@@ -56,7 +56,7 @@ export interface ChangesActions {
 
 export const INSTRUCTIONS_FILE = "AGENTS.md";
 export const MAIN_FILE = "SKILL.md";
-export const LONG_SKILL_WORDS = 2000;
+const LONG_SKILL_WORDS = 2000;
 
 export const viewKey = (view: ChangesView): string => {
   if (view.kind === "skill") return `skill:${view.id}`;

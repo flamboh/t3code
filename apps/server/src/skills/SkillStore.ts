@@ -196,7 +196,7 @@ export function isHalfWritten(
   );
 }
 
-export function splitEditedInstructions(
+function splitEditedInstructions(
   text: string,
   applied: { readonly shared: string; readonly provider: string; readonly computer: string },
 ): { readonly part: "shared" | "provider" | "computer"; readonly contents: string } | undefined {

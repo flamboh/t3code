@@ -751,11 +751,8 @@ export function ChangesDirection() {
   const dropDraft = (key: string) =>
     setDrafts((current) => current.filter((draft) => draft.key !== key));
 
-  const report = (
-    text: string,
-    undoSteps: ReadonlyArray<UndoStep> = [],
-    onHome = view === null,
-  ) => {
+  const report = (text: string, undoSteps: ReadonlyArray<UndoStep> = [], home?: boolean) => {
+    const onHome = home ?? view === null;
     if (onHome) setOutcome({ text, steps: undoSteps });
     else {
       notify(

@@ -43,7 +43,7 @@ export type SkillPreviewItem = typeof SkillPreviewItem.Type;
 export const SkillPreviewResult = Schema.Struct({ skills: Schema.Array(SkillPreviewItem) });
 export type SkillPreviewResult = typeof SkillPreviewResult.Type;
 
-export const MAX_SKILLS_PER_INSTALL = 200;
+const MAX_SKILLS_PER_INSTALL = 200;
 
 export const SkillInstallInput = Schema.Struct({
   source: SkillSource,
