@@ -45,6 +45,30 @@ side lists and revokes it in Sharing & access like any other session, and owns i
   [`PeerThreadRelay`](../../apps/server/src/peer/PeerThreadRelay.ts) proxies the same stream format
   read-only so there is no second transcript schema to maintain.
 
+## Skills sync
+
+One environment, the home computer, holds the skill library. The others follow it over their own
+[peer link](#peer-links) to it, so a sleeping laptop needs no inbound route and a link revoked on
+the home computer ends its sync. This is the one place where content crosses environments without
+an agent asking: a computer joins only when its user confirms a preview of what changes there.
+
+- **Only full-access links sync.** A skill can carry scripts that agents run, so receiving one is
+  receiving code. A lower access level would let a fenced link reach past its fence through a skill.
+  The routes ([`skillSyncHttp.ts`](../../apps/server/src/skills/skillSyncHttp.ts)) check this on
+  every call; the client's check only gives a better message.
+- **The home computer orders changes.** A computer sends an edit with the revision it started from.
+  When that is no longer the latest, the home computer keeps the edit as a conflict and changes
+  nothing. It never merges and never picks a side. A person settles it there.
+- **Deleting leaves a marker.** An item keeps its ID after it is deleted, so a computer that was
+  offline learns of the deletion instead of sending the skill back. Never prune these markers.
+- **Names it does not own block, they do not lose.** When another tool's skill already has the name
+  anywhere an agent looks, the item waits on that computer until its user agrees to replace it.
+- **Record before replacing.** Every replaced or deleted folder goes into the local history first,
+  and a failure to record stops the change. The write journal lists the old and new hash of each
+  file, which is how a write cut short is told apart from an edit made while the server was off.
+- **Many skills gone at once is not a deletion.** An unmounted or emptied folder looks the same as
+  deleting everything, so sync stops and asks.
+
 ## Hosted web is a client
 
 The hosted web app stores its connection catalog in the browser and connects directly to each
