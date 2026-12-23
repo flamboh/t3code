@@ -246,6 +246,15 @@ import * as HistoryReads from "./diagnostics/HistoryReads.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
+import * as SkillHistory from "./skills/SkillHistory.ts";
+import * as SkillHomeClient from "./skills/SkillHomeClient.ts";
+import * as SkillInstaller from "./skills/SkillInstaller.ts";
+import * as SkillLibrary from "./skills/SkillLibrary.ts";
+import * as SkillStore from "./skills/SkillStore.ts";
+import * as SkillSync from "./skills/SkillSync.ts";
+import * as SkillSyncHttp from "./skills/skillSyncHttp.ts";
+import * as SkillTree from "./skills/SkillTree.ts";
+import * as SkillUsage from "./skills/SkillUsage.ts";
 import * as TriageService from "./triage/TriageService.ts";
 import * as DesktopTelemetryReceiver from "./resourceTelemetry/DesktopTelemetryReceiver.ts";
 import * as NativeTelemetryClient from "./resourceTelemetry/NativeTelemetryClient.ts";
@@ -963,7 +972,7 @@ const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
   ),
 );
 
-const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
+const layerRuntimeDependenciesBase = layerRuntimeCoreDependencies.pipe(
   Layer.provideMerge(layerUsage),
   Layer.provideMerge(layerBackground),
   // The same layer the event sink uses; memoized, subscriptions and batch ranking share it.
@@ -1004,6 +1013,20 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   Layer.provide(NetService.layer),
 );
 
+const layerSkills = Layer.merge(
+  SkillUsage.layer,
+  SkillSync.layer.pipe(
+    Layer.provideMerge(SkillLibrary.layer),
+    Layer.provideMerge(SkillStore.layer),
+    Layer.provideMerge(SkillHistory.layer),
+    Layer.provide(SkillTree.layer),
+    Layer.provide(SkillInstaller.layer),
+    Layer.provide(SkillHomeClient.layer.pipe(Layer.provide(PeerLinks.layer))),
+  ),
+);
+
+const layerRuntimeDependencies = layerSkills.pipe(Layer.provideMerge(layerRuntimeDependenciesBase));
+
 const layerCommandReadiness = HttpRouter.middleware(
   (httpEffect) =>
     Effect.flatMap(ServerRuntimeStartup.ServerRuntimeStartup, (startup) =>
@@ -1035,6 +1058,7 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerAttachmentUploadRoute,
     GuestHttp.layer,
     LinkThreadHttp.layer,
+    SkillSyncHttp.layer,
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,

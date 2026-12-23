@@ -317,6 +317,9 @@ import { commandFeatureUsage, featureUsage } from "./telemetry/FeatureUsage.ts";
 import type { TelemetryOwner } from "./telemetry/Identify.ts";
 import * as UsageService from "./usage/UsageService.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
+import * as SkillLibrary from "./skills/SkillLibrary.ts";
+import * as SkillSync from "./skills/SkillSync.ts";
+import * as SkillUsage from "./skills/SkillUsage.ts";
 import * as TriageService from "./triage/TriageService.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as IssueService from "./issue/IssueService.ts";
@@ -3564,6 +3567,9 @@ const layerWsRpc = (
         );
         const processDiagnostics = yield* ProcessDiagnostics.ProcessDiagnostics;
         const triage = yield* TriageService.TriageService;
+        const skillLibrary = yield* SkillLibrary.SkillLibrary;
+        const skillSync = yield* SkillSync.SkillSync;
+        const skillUsage = yield* SkillUsage.SkillUsage;
         const hostResources = yield* HostResources.HostResources;
         const processResourceMonitor = yield* ProcessResourceMonitor.ProcessResourceMonitor;
         const relayClient = yield* RelayClient.RelayClient;
@@ -4470,6 +4476,15 @@ const layerWsRpc = (
           [WS_METHODS.serverCheckOtlpEndpoint]: (input) => otlpEndpointCheck.check(input),
           [WS_METHODS.serverListTextGeneratorModels]: (input) => textGenerators.listModels(input),
           [WS_METHODS.serverPrepareTriage]: (input) => triage.prepare(input),
+          [WS_METHODS.subscribeSkills]: () => skillSync.subscribe,
+          [WS_METHODS.skillsReadFile]: (input) => skillLibrary.readFile(input),
+          [WS_METHODS.skillsHistory]: (input) => skillLibrary.history(input),
+          [WS_METHODS.skillsUsage]: () => skillUsage.read,
+          [WS_METHODS.skillsChange]: (input) => skillSync.change(input),
+          [WS_METHODS.skillsPreview]: (input) => skillLibrary.preview(input),
+          [WS_METHODS.skillsInstall]: (input) => skillLibrary.install(input),
+          [WS_METHODS.skillsUpdate]: (input) => skillLibrary.updateSkill(input),
+          [WS_METHODS.skillsPreviewJoin]: (input) => skillSync.previewJoin(input),
           [WS_METHODS.serverSignalProcess]: (input) => processDiagnostics.signal(input),
           [WS_METHODS.cloudGetRelayClientStatus]: (_input) => relayClient.resolve,
           [WS_METHODS.cloudInstallRelayClient]: (_input) =>

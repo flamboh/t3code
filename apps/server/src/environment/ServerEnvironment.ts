@@ -3,6 +3,7 @@ import {
   ORCHESTRATION_PROTOCOL_VERSION,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   type ExecutionEnvironmentDescriptor,
+  SKILL_SYNC_PROTOCOL,
 } from "@t3tools/contracts";
 import { findVoiceDecoder } from "@t3tools/shared/m4a";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -298,6 +299,7 @@ export const make = Effect.gen(function* () {
       ignoredFileSearch: true,
       windowsDrivePaths,
       triage: true,
+      skillSync: SKILL_SYNC_PROTOCOL,
       oneTimeSchedules: true,
       freshContext: true,
       scheduledTaskThreadModes: true,

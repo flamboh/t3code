@@ -1500,6 +1500,56 @@ export function createServerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.serverRunStorageCleanup,
       concurrency: { mode: "singleFlight", key: ({ environmentId }) => environmentId },
     }),
+    skills: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+      label: "environment-data:skills",
+      tag: WS_METHODS.subscribeSkills,
+      idleTtlMs: 30_000,
+    }),
+    skillFile: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:skills:file",
+      tag: WS_METHODS.skillsReadFile,
+      staleTimeMs: 0,
+      idleTtlMs: 60_000,
+    }),
+    skillHistory: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:skills:history",
+      tag: WS_METHODS.skillsHistory,
+      staleTimeMs: 0,
+      idleTtlMs: 60_000,
+    }),
+    skillUsage: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:skills:usage",
+      tag: WS_METHODS.skillsUsage,
+      staleTimeMs: 60_000,
+      idleTtlMs: 5 * 60_000,
+    }),
+    readSkillFile: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:read-file",
+      tag: WS_METHODS.skillsReadFile,
+    }),
+    changeSkills: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:change",
+      tag: WS_METHODS.skillsChange,
+      concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+    }),
+    previewSkills: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:preview",
+      tag: WS_METHODS.skillsPreview,
+    }),
+    installSkills: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:install",
+      tag: WS_METHODS.skillsInstall,
+      concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+    }),
+    updateSkill: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:update",
+      tag: WS_METHODS.skillsUpdate,
+      concurrency: { mode: "serial", key: ({ environmentId }) => environmentId },
+    }),
+    previewSkillJoin: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:skills:preview-join",
+      tag: WS_METHODS.skillsPreviewJoin,
+    }),
     prepareTriage: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:prepare-triage",
       tag: WS_METHODS.serverPrepareTriage,

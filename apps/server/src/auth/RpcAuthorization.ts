@@ -107,6 +107,11 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.toolsList]: AuthOrchestrationReadScope,
   // Other agents' configs can name private URLs and commands; only someone who manages agents sees them.
   [WS_METHODS.toolsAgentMcpServers]: AuthProvidersManageScope,
+  [WS_METHODS.subscribeSkills]: AuthFilesystemReadScope,
+  [WS_METHODS.skillsReadFile]: AuthFilesystemReadScope,
+  [WS_METHODS.skillsHistory]: AuthFilesystemReadScope,
+  [WS_METHODS.skillsUsage]: AuthFilesystemReadScope,
+  [WS_METHODS.skillsPreview]: AuthFilesystemReadScope,
   [WS_METHODS.peerLinksList]: AuthAccessReadScope,
   // Names only, so a client that reads threads can open a linked environment's.
   [WS_METHODS.peerLinksNames]: AuthOrchestrationReadScope,

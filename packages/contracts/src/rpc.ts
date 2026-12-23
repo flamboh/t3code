@@ -200,6 +200,26 @@ import {
   ReviewDiffPreviewResult,
 } from "./review.ts";
 import { KeybindingsConfigError } from "./keybindings.ts";
+import {
+  SkillInstallInput,
+  SkillInstallResult,
+  SkillLibraryError,
+  SkillPreviewInput,
+  SkillPreviewResult,
+} from "./skills.ts";
+import {
+  SkillsChangeInput,
+  SkillsChangeResult,
+  SkillsHistoryInput,
+  SkillsHistoryResult,
+  SkillsJoinPreviewInput,
+  SkillsJoinPreviewResult,
+  SkillsReadFileInput,
+  SkillsReadFileResult,
+  SkillsState,
+  SkillsUpdateInput,
+  SkillsUsageResult,
+} from "./skillLibrary.ts";
 import { OrchestrationSearchThreadsError } from "./threadSearch.ts";
 import {
   ProviderMcpSignInCompleteInput,
@@ -704,6 +724,15 @@ export const WS_METHODS = {
   serverReportClientError: "server.reportClientError",
   serverListTextGeneratorModels: "server.listTextGeneratorModels",
   serverPrepareTriage: "server.prepareTriage",
+  subscribeSkills: "skills.subscribe",
+  skillsReadFile: "skills.readFile",
+  skillsHistory: "skills.history",
+  skillsUsage: "skills.usage",
+  skillsChange: "skills.change",
+  skillsPreview: "skills.preview",
+  skillsInstall: "skills.install",
+  skillsUpdate: "skills.update",
+  skillsPreviewJoin: "skills.previewJoin",
   serverSignalProcess: "server.signalProcess",
   serverReportClientActivity: "server.reportClientActivity",
   serverGetUsageSummary: "server.getUsageSummary",
@@ -1354,6 +1383,63 @@ const WsServerListTextGeneratorModelsRpc = Rpc.make(WS_METHODS.serverListTextGen
   payload: ListTextGeneratorModelsInput,
   success: ListTextGeneratorModelsResult,
   error: Schema.Union([TextGeneratorError, EnvironmentAuthorizationError]),
+});
+
+const SkillsRpcError = Schema.Union([SkillLibraryError, EnvironmentAuthorizationError]);
+
+const WsSubscribeSkillsRpc = Rpc.make(WS_METHODS.subscribeSkills, {
+  payload: Schema.Struct({}),
+  success: SkillsState,
+  error: SkillsRpcError,
+  stream: true,
+});
+
+const WsSkillsReadFileRpc = Rpc.make(WS_METHODS.skillsReadFile, {
+  payload: SkillsReadFileInput,
+  success: SkillsReadFileResult,
+  error: SkillsRpcError,
+});
+
+const WsSkillsHistoryRpc = Rpc.make(WS_METHODS.skillsHistory, {
+  payload: SkillsHistoryInput,
+  success: SkillsHistoryResult,
+  error: SkillsRpcError,
+});
+
+const WsSkillsUsageRpc = Rpc.make(WS_METHODS.skillsUsage, {
+  payload: Schema.Struct({}),
+  success: SkillsUsageResult,
+  error: SkillsRpcError,
+});
+
+const WsSkillsChangeRpc = Rpc.make(WS_METHODS.skillsChange, {
+  payload: SkillsChangeInput,
+  success: SkillsChangeResult,
+  error: SkillsRpcError,
+});
+
+const WsSkillsPreviewRpc = Rpc.make(WS_METHODS.skillsPreview, {
+  payload: SkillPreviewInput,
+  success: SkillPreviewResult,
+  error: SkillsRpcError,
+});
+
+const WsSkillsInstallRpc = Rpc.make(WS_METHODS.skillsInstall, {
+  payload: SkillInstallInput,
+  success: SkillInstallResult,
+  error: SkillsRpcError,
+});
+
+const WsSkillsUpdateRpc = Rpc.make(WS_METHODS.skillsUpdate, {
+  payload: SkillsUpdateInput,
+  success: SkillsChangeResult,
+  error: SkillsRpcError,
+});
+
+const WsSkillsPreviewJoinRpc = Rpc.make(WS_METHODS.skillsPreviewJoin, {
+  payload: SkillsJoinPreviewInput,
+  success: SkillsJoinPreviewResult,
+  error: SkillsRpcError,
 });
 
 const WsServerPrepareTriageRpc = Rpc.make(WS_METHODS.serverPrepareTriage, {
@@ -2884,6 +2970,15 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerReportClientErrorRpc,
   WsServerListTextGeneratorModelsRpc,
   WsServerPrepareTriageRpc,
+  WsSubscribeSkillsRpc,
+  WsSkillsReadFileRpc,
+  WsSkillsHistoryRpc,
+  WsSkillsUsageRpc,
+  WsSkillsChangeRpc,
+  WsSkillsPreviewRpc,
+  WsSkillsInstallRpc,
+  WsSkillsUpdateRpc,
+  WsSkillsPreviewJoinRpc,
   WsServerGetUsageSummaryRpc,
   WsServerRefreshUsageRatesRpc,
   WsServerSignalProcessRpc,
