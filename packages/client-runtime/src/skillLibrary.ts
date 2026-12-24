@@ -12,10 +12,10 @@ import {
   type SkillInstallOutcome,
   type SkillPreviewItem,
   type SkillRevision,
+  type SkillRevisionId,
   type SkillsJoinPreviewResult,
   type SkillsState,
   type SkillsUsageResult,
-  type SkillSyncConflict,
   type SkillSyncProblem,
   type SkillSyncState,
 } from "@t3tools/contracts";
@@ -342,13 +342,7 @@ export function skillHints(skill: LibrarySkill): ReadonlyArray<string | Msg> {
 export type SkillProblemState = SkillSyncProblem["state"];
 export type SkillMark = SkillProblemState | "sameName";
 
-const MARK_ORDER: ReadonlyArray<SkillMark> = [
-  "conflict",
-  "failed",
-  "blocked",
-  "sameName",
-  "waiting",
-];
+const MARK_ORDER: ReadonlyArray<SkillMark> = ["failed", "blocked", "sameName", "waiting"];
 
 export interface ComputerProblem extends SkillSyncProblem {
   readonly environmentId: EnvironmentId;
@@ -388,8 +382,6 @@ export function itemMark(
 
 export function problemText(problem: Pick<ComputerProblem, "state" | "online">): string | Msg {
   switch (problem.state) {
-    case "conflict":
-      return msg("Has a different version");
     case "blocked":
       return msg("Something is in the way");
     case "failed":
@@ -433,15 +425,13 @@ export function itemStatus(
     const [problem] = problems;
     const home = sync.home.label;
     const text =
-      problem?.state === "conflict"
-        ? msg`Changed here and on ${{ home }}. Settle it on ${{ home }}.`
-        : problem?.state === "blocked" || problem?.state === "failed"
-          ? msg`Not in step with ${{ home }}.`
-          : sync.connection !== "online"
-            ? msg`Not connected to ${{ home }}. Changes sync later.`
-            : problem?.state === "waiting"
-              ? msg`Syncing with ${{ home }} now.`
-              : msg`Same as on ${{ home }}.`;
+      problem?.state === "blocked" || problem?.state === "failed"
+        ? msg`Not in step with ${{ home }}.`
+        : sync.connection !== "online"
+          ? msg`Not connected to ${{ home }}. Changes sync later.`
+          : problem?.state === "waiting"
+            ? msg`Syncing with ${{ home }} now.`
+            : msg`Same as on ${{ home }}.`;
     const bad = problem !== undefined && problem.state !== "waiting";
     return {
       tone: bad ? "warning" : sync.connection === "online" ? "good" : "quiet",
@@ -457,25 +447,22 @@ export function itemStatus(
       .map((problem) => problem.computer);
   const list = (names: ReadonlyArray<string>) => formatConjunctionList(names, locale, resolve);
   const total = sync.computers.length + 1;
-  const conflict = named("conflict");
   const stuck = [...named("blocked"), ...named("failed")];
   const offline = named("waiting", false);
   const arriving = named("waiting", true);
   const text =
     total === 1
       ? msg`Only on ${{ computer: state.computer }}. No other computer uses this library yet.`
-      : conflict.length > 0
-        ? msg`${plural({ count: conflict.length }, { one: part`${{ computers: list(conflict) }} has a different version.`, other: part`${{ computers: list(conflict) }} have different versions.` })}`
-        : stuck.length > 0
-          ? msg`Not synced to ${{ computers: list(stuck) }}. Open this for the reason.`
-          : offline.length > 0
-            ? msg`${plural({ count: offline.length }, { one: part`${{ computers: list(offline) }} is offline and gets this later.`, other: part`${{ computers: list(offline) }} are offline and get this later.` })}`
-            : arriving.length > 0
-              ? msg`Going to ${{ computers: list(arriving) }} now.`
-              : msg`Up to date on all ${{ count: total }} computers.`;
+      : stuck.length > 0
+        ? msg`Not synced to ${{ computers: list(stuck) }}. Open this for the reason.`
+        : offline.length > 0
+          ? msg`${plural({ count: offline.length }, { one: part`${{ computers: list(offline) }} is offline and gets this later.`, other: part`${{ computers: list(offline) }} are offline and get this later.` })}`
+          : arriving.length > 0
+            ? msg`Going to ${{ computers: list(arriving) }} now.`
+            : msg`Up to date on all ${{ count: total }} computers.`;
   return {
     tone:
-      conflict.length + stuck.length > 0
+      stuck.length > 0
         ? "warning"
         : offline.length + arriving.length > 0 || total === 1
           ? "quiet"
@@ -709,13 +696,13 @@ function sharedLines(left: ReadonlyArray<string>, right: ReadonlyArray<string>) 
   return pairs;
 }
 
-export interface ComparedLine {
+interface ComparedLine {
   readonly number: number;
   readonly text: string;
   readonly changed: boolean;
 }
 
-export function compareTexts(left: string, right: string) {
+function compareTexts(left: string, right: string) {
   const leftLines = linesOf(left);
   const rightLines = linesOf(right);
   const pairs = sharedLines(leftLines, rightLines);
@@ -804,23 +791,65 @@ export function revisionReasonText(reason: SkillRevision["reason"]): string | Ms
     case "replaced":
       return msg("Kept before it was replaced");
     case "conflict":
-      return msg("Changed on another computer");
+      return msg("From another computer, not used");
   }
 }
 
-export function orphanConflicts(state: SkillsState): ReadonlyArray<SkillSyncConflict> {
-  if (state.sync.role !== "home") return [];
-  const items = new Set<string>([
-    ...state.skills.flatMap((skill) => (skill.itemId === null ? [] : [skill.itemId])),
-    ...state.instructions.texts.map((text) => text.itemId),
-  ]);
-  return state.sync.conflicts.filter((conflict) => !items.has(conflict.itemId));
+export interface ConflictNotice {
+  readonly key: string;
+  readonly conflictIds: ReadonlyArray<string>;
+  readonly title: string;
+  readonly description: string;
+  readonly useOther: {
+    readonly label: string;
+    readonly done: string;
+    readonly revisionId: SkillRevisionId;
+  } | null;
 }
 
-export const itemConflicts = (state: SkillsState, itemId: string | null) =>
-  state.sync.role === "home"
-    ? state.sync.conflicts.filter((conflict) => conflict.itemId === itemId)
-    : [];
+export function conflictNotice(
+  state: SkillsState,
+  computers: ReadonlyArray<NamedComputer>,
+  locale: string,
+  resolve: M,
+): ConflictNotice | null {
+  if (state.sync.role !== "home") return null;
+  const { conflicts } = state.sync;
+  const [first] = conflicts;
+  if (first === undefined) return null;
+  const home = state.computer;
+  const conflictIds = conflicts.map((conflict) => conflict.id);
+  const key = conflictIds.join();
+  const names = [...new Set(conflicts.map((entry) => itemLabel(entry, computers, resolve)))];
+  if (conflicts.length > 1) {
+    return {
+      key,
+      conflictIds,
+      title: resolve(
+        msg`Edited in two places: ${{ names: formatConjunctionList(names, locale, resolve) }}`,
+      ),
+      description: resolve(
+        msg`The versions from ${{ home }} are in use. The others are in History.`,
+      ),
+      useOther: null,
+    };
+  }
+  const { computer, revisionId } = first;
+  const name = names[0] ?? first.name;
+  return {
+    key,
+    conflictIds,
+    title: resolve(msg`${{ name }} was also edited on ${{ computer }}`),
+    description: resolve(
+      msg`The version from ${{ home }} is in use. The one from ${{ computer }} is in History.`,
+    ),
+    useOther: {
+      label: resolve(msg`Use the one from ${{ computer }}`),
+      done: resolve(msg`${{ name }} now has the version from ${{ computer }}`),
+      revisionId,
+    },
+  };
+}
 
 export function installSelection(
   found: ReadonlyArray<SkillPreviewItem>,
@@ -876,22 +905,4 @@ export function joinInput(
       shared.has(target.driver) ? [target.driver] : [],
     ),
   };
-}
-
-export function askAgentPrompt(input: {
-  readonly state: SkillsState;
-  readonly request: string;
-  readonly skill: Pick<LibrarySkill, "name" | "folder"> | null;
-  readonly instructionsPath: string | null;
-}): string {
-  const { state, skill, instructionsPath, request } = input;
-  const separator = state.libraryFolder.includes("\\") ? "\\" : "/";
-  const where =
-    skill !== null
-      ? `Work on the agent skill "${skill.name}". Its folder is ${skill.folder} and its main file is ${skill.folder}${separator}${SKILL_FILE}. Read it first.`
-      : instructionsPath !== null
-        ? `Work on my agent instructions in ${instructionsPath}. Read the file first.`
-        : `Work on my agent skill library. Each folder in ${state.libraryFolder} is one skill, with a ${SKILL_FILE} as its main file.`;
-  // oxlint-disable-next-line t3code/no-untranslated-copy -- a prompt for an agent, which stays English
-  return `${where} Edit the files in place. T3 Code keeps older versions and syncs the changes.\n\n${request.trim()}`;
 }

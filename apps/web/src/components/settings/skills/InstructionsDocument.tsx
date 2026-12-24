@@ -1,10 +1,8 @@
 import {
   agentName,
-  askAgentPrompt,
   composedInstructions,
   editText,
   instructionsText,
-  itemConflicts,
   itemStatus,
   openText,
   partKey,
@@ -33,16 +31,8 @@ import {
 import { Spinner } from "~/components/ui/spinner";
 import { toastManager } from "~/components/ui/toast";
 import { ConfirmDialog, FileContents } from "./ConfirmDialog";
-import {
-  AgentIcon,
-  AskAgent,
-  DocumentFrame,
-  MarkdownPreview,
-  StatusLine,
-  TextEditor,
-} from "./DocumentParts";
-import { ChangedElsewhere, type DocumentProps } from "./SkillDocument";
-import { SkillConflict } from "./SkillConflict";
+import { AgentIcon, DocumentFrame, MarkdownPreview, StatusLine, TextEditor } from "./DocumentParts";
+import type { DocumentProps } from "./SkillDocument";
 import { HistoryButton } from "./SkillHistory";
 import {
   failureToast,
@@ -302,7 +292,7 @@ export function InstructionsDocument({
   const gt = useGT();
   const m = useMessages();
   const change = useSkillChange();
-  const { pending, busy, run } = usePending();
+  const { pending, run } = usePending();
   const [clash, setClash] = useState(false);
   const { environmentId, state, computers, canChange, locale } = library;
   const { texts, targets } = state.instructions;
@@ -327,8 +317,13 @@ export function InstructionsDocument({
       store.write(key, (current) =>
         textSaved(current, { contents, hash: outcome.value.hash ?? "", replacedHash: hash }),
       );
-    } else if (outcome.reason === "changed") setClash(true);
-    else failureToast(gt`Could not save the instructions`, outcome.message);
+    } else if (outcome.reason === "changed") {
+      setClash(true);
+      failureToast(
+        gt`${{ name: label }} changed while you were editing`,
+        gt`Your text is still here, but not saved. Save again to use it, or discard it to see the new version. History keeps both.`,
+      );
+    } else failureToast(gt`Could not save the instructions`, outcome.message);
   };
   const starters =
     part.kind === "shared" && open.contents.trim() === "" && canChange
@@ -348,7 +343,7 @@ export function InstructionsDocument({
       }
       dirty={open.dirty}
       saving={pending === "save"}
-      onSave={() => void save(open.hash)}
+      onSave={() => void save(clash ? saved.hash : open.hash)}
       onDiscard={() => {
         setClash(false);
         store.drop([key]);
@@ -357,40 +352,16 @@ export function InstructionsDocument({
       actions={
         <>
           {stored === undefined || saved.hash === null ? null : (
-            <>
-              <AskAgent
-                library={library}
-                title={gt`What should it do with these instructions?`}
-                promptFor={(request) =>
-                  askAgentPrompt({ state, request, skill: null, instructionsPath: stored.path })
-                }
-              />
-              <HistoryButton
-                library={library}
-                subject={{ kind: "instructions", part }}
-                now={{ kind: "text", text: saved.contents }}
-                canRestore={canChange && !open.dirty}
-              />
-            </>
+            <HistoryButton
+              library={library}
+              subject={{ kind: "instructions", part }}
+              now={{ kind: "text", text: saved.contents }}
+              canRestore={canChange && !open.dirty}
+            />
           )}
         </>
       }
     >
-      {itemConflicts(state, itemId).map((conflict) => (
-        <SkillConflict key={conflict.id} library={library} conflict={conflict} dirty={open.dirty} />
-      ))}
-      {clash && open.dirty ? (
-        <ChangedElsewhere
-          theirs={saved.contents}
-          mine={open.contents}
-          busy={busy}
-          onKeepMine={() => void save(saved.hash)}
-          onUseTheirs={() => {
-            setClash(false);
-            store.drop([key]);
-          }}
-        />
-      ) : null}
       <header className="space-y-1.5">
         <h2 className="text-xl font-semibold wrap-anywhere">
           {part.kind === "shared" ? <T>Shared instructions</T> : gt`Only for ${{ name: label }}`}

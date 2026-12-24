@@ -57,8 +57,9 @@ an agent asking: a computer joins only when its user confirms a preview of what 
   The routes ([`skillSyncHttp.ts`](../../apps/server/src/skills/skillSyncHttp.ts)) check this on
   every call; the client's check only gives a better message.
 - **The home computer orders changes.** A computer sends an edit with the revision it started from.
-  When that is no longer the latest, the home computer keeps the edit as a conflict and changes
-  nothing. It never merges and never picks a side. A person settles it there.
+  When that is no longer the latest, the home computer's version stays. It records the edit in the
+  item's history before it answers, and tells the sender to drop that exact content. An edit wins
+  over a deletion. It never merges, because a merged skill is text nobody wrote or checked.
 - **Deleting leaves a marker.** An item keeps its ID after it is deleted, so a computer that was
   offline learns of the deletion instead of sending the skill back. Never prune these markers.
 - **Names it does not own block, they do not lose.** When another tool's skill already has the name

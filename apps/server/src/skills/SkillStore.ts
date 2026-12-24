@@ -61,10 +61,7 @@ export const Conflict = Schema.Struct({
   environmentId: EnvironmentId,
   at: Schema.String,
   name: Schema.String,
-  hash: Schema.String,
-  deleted: Schema.Boolean,
   revisionId: SkillRevisionId,
-  source: Schema.NullOr(SkillInstallSource),
 });
 export type Conflict = typeof Conflict.Type;
 

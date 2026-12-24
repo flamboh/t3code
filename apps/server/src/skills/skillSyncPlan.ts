@@ -97,10 +97,6 @@ export function planSync(input: {
       steps.push(incoming());
       continue;
     }
-    if (input.manifest.conflicts[item.id] === localHash) {
-      problem(item, "conflict");
-      continue;
-    }
     steps.push({ kind: "push", item, baseRevision: item.revision });
   }
   return steps;

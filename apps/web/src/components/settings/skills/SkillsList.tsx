@@ -1,11 +1,8 @@
 import {
-  askAgentPrompt,
   computersSummary,
   instructionParts,
   isUnsaved,
-  itemLabel,
   itemMark,
-  orphanConflicts,
   partKey,
   partLabel,
   type SkillMark,
@@ -18,7 +15,6 @@ import {
 import type { DeletedSkill, InstructionsPart, LibrarySkill, SkillId } from "@t3tools/contracts";
 import { type Msg, msg, T, useGT, useMessages } from "gt-react";
 import {
-  BotIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   CircleAlertIcon,
@@ -35,7 +31,6 @@ import {
 } from "lucide-react";
 import { type ReactNode, useState } from "react";
 
-import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "~/components/ui/input-group";
 import {
@@ -53,9 +48,8 @@ import {
 import { ScrollArea } from "~/components/ui/scroll-area";
 import { Spinner } from "~/components/ui/spinner";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
-import { cn } from "~/lib/utils";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { AgentIcon, AskAgent, MachineIcon } from "./DocumentParts";
+import { AgentIcon, MachineIcon } from "./DocumentParts";
 import { instructionsDraftKey } from "./InstructionsDocument";
 import type { AddDialog } from "./SkillDialogs";
 import { type DraftStore, skillDraftPrefix, UnsavedDot } from "./SkillDocument";
@@ -70,10 +64,9 @@ import {
 export type OpenItem =
   | { readonly kind: "skill"; readonly key: string }
   | { readonly kind: "instructions"; readonly part: InstructionsPart }
-  | { readonly kind: "conflict"; readonly id: string }
   | { readonly kind: "computers" };
 
-const MARK_TEXT: Record<Exclude<SkillMark, "conflict">, string | Msg> = {
+const MARK_TEXT: Record<SkillMark, string | Msg> = {
   waiting: msg("Waiting for a computer"),
   blocked: msg("Something is in the way on a computer"),
   failed: msg("Could not sync to a computer"),
@@ -86,13 +79,6 @@ const ROW_CLASS =
 function Mark({ mark }: { readonly mark: SkillMark | null }) {
   const m = useMessages();
   if (mark === null) return null;
-  if (mark === "conflict") {
-    return (
-      <Badge variant="warning">
-        <T context="two computers changed the same thing">Conflict</T>
-      </Badge>
-    );
-  }
   const text = m(MARK_TEXT[mark]);
   const Icon = mark === "waiting" ? ClockIcon : mark === "sameName" ? CopyIcon : CircleAlertIcon;
   return (
@@ -360,14 +346,13 @@ export function SkillsList({
   const m = useMessages();
   const [sort, setSort] = useState<SkillSort>("name");
   const [unusedOnly, setUnusedOnly] = useState(false);
-  const { state, uses, problems, computers, canChange } = library;
+  const { state, uses, problems, canChange } = library;
   const needle = query.trim().toLowerCase();
   const shown = visibleSkills(state.skills, { query, sort, unusedOnly, uses });
   const own = shown.filter((skill) => skill.itemId !== null);
   const outside = shown.filter((skill) => skill.itemId === null);
   const all = state.skills.filter((skill) => skill.itemId !== null);
   const unused = unusedSkillCount(all, uses);
-  const lost = orphanConflicts(state);
   const formatNumber = new Intl.NumberFormat(library.locale);
   const isOpen = (skill: LibrarySkill) =>
     open?.kind === "skill" && (open.key === skillKey(skill) || open.key === skill.id);
@@ -464,27 +449,6 @@ export function SkillsList({
             needle={needle}
             onOpen={onOpen}
           />
-          {lost.length > 0 ? (
-            <section>
-              <GroupHeader title={<T>Needs a choice</T>} />
-              <ul>
-                {lost.map((conflict) => (
-                  <Row
-                    key={conflict.id}
-                    selected={open?.kind === "conflict" && open.id === conflict.id}
-                    onOpen={() => onOpen({ kind: "conflict", id: conflict.id })}
-                  >
-                    <span dir="ltr" className="min-w-0 truncate">
-                      {itemLabel(conflict, computers, m)}
-                    </span>
-                    <span className="ms-auto flex shrink-0">
-                      <Mark mark="conflict" />
-                    </span>
-                  </Row>
-                ))}
-              </ul>
-            </section>
-          ) : null}
           <section>
             <GroupHeader
               title={
@@ -584,21 +548,6 @@ export function SkillsList({
         </nav>
       </ScrollArea>
       <div className="shrink-0 border-t border-border/60 p-2">
-        <AskAgent
-          library={library}
-          title={gt`What should it do with your library?`}
-          promptFor={(request) =>
-            askAgentPrompt({ state, request, skill: null, instructionsPath: null })
-          }
-          trigger={
-            <button type="button" className={cn(ROW_CLASS, "w-full")}>
-              <BotIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
-              <span className="min-w-0 truncate">
-                <T>Ask an agent about your library</T>
-              </span>
-            </button>
-          }
-        />
         <ul>
           <Row selected={open?.kind === "computers"} onOpen={() => onOpen({ kind: "computers" })}>
             <MonitorSmartphoneIcon
@@ -606,7 +555,7 @@ export function SkillsList({
               className="size-3.5 shrink-0 text-muted-foreground"
             />
             <span className="shrink-0">
-              <T>Computers</T>
+              <T context="keeping skills the same on all computers">Sync</T>
             </span>
             <span className="ms-auto min-w-0 truncate text-xs text-muted-foreground">
               {m(computersSummary(state))}

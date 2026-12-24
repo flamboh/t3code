@@ -318,9 +318,7 @@ const make = Effect.gen(function* () {
       baseRevision: step.baseRevision,
       files,
     });
-    if (answer.answer === "conflict") {
-      return head.deleted ? undefined : problemOf(head, "conflict");
-    }
+    if (answer.answer === "conflict") return undefined;
     if (answer.answer === "refused" && answer.reason === "busy") {
       return problemOf(head, "waiting", answer.message);
     }
@@ -416,7 +414,7 @@ const make = Effect.gen(function* () {
               {
                 ...head,
                 baseName: head.name,
-                deletedAt: head.deleted ? (history.list(head.id)[0]?.revision.at ?? null) : null,
+                deletedAt: head.deleted ? (history.latest(head.id)?.revision.at ?? null) : null,
                 executables: state.items[head.id]?.executables ?? [],
               },
             ]),

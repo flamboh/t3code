@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
 
-import { SkillsPage } from "../components/settings/skills/SkillsPage";
+import { SkillsLibrary } from "../components/settings/skills/SkillsLibrary";
 
-export const Route = createFileRoute("/_chat/settings/skills")({ component: SkillsPage });
+export const Route = createFileRoute("/_chat/settings/skills")({ component: SkillsLibrary });

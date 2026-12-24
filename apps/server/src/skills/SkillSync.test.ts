@@ -130,7 +130,6 @@ const settled = (home: Machine, ...computers: ReadonlyArray<Machine>) =>
   until(home, ({ sync }) =>
     Effect.succeed(
       sync.role === "home" &&
-        sync.conflicts.length === 0 &&
         computers.every((computer) =>
           sync.computers.some(
             (entry) =>
@@ -143,8 +142,20 @@ const settled = (home: Machine, ...computers: ReadonlyArray<Machine>) =>
     ),
   );
 
-const conflictOf = (home: Machine) =>
-  home.state.pipe(Effect.map(({ sync }) => (sync.role === "home" ? sync.conflicts[0] : undefined)));
+const conflictOn = Effect.fnUntraced(function* (home: Machine) {
+  yield* until(home, ({ sync }) =>
+    Effect.succeed(sync.role === "home" && sync.conflicts.length > 0),
+  );
+  const { sync } = yield* home.state;
+  assert(sync.role === "home");
+  assert.strictEqual(sync.conflicts.length, 1);
+  return sync.conflicts[0]!;
+});
+
+const historyOf = (on: Machine, name: string) =>
+  Context.get(on.services, SkillLibrary.SkillLibrary).history({
+    subject: { kind: "skill", id: on.skill(name) },
+  });
 
 const joinAll = Effect.fnUntraced(function* (home: Machine, ...computers: ReadonlyArray<Machine>) {
   yield* home.sync.change({ kind: "becomeHome" });
@@ -252,38 +263,53 @@ test(
   }),
 );
 
-it.live.each(["home", "computer", "both"] as const)(
-  "a conflict overwrites nothing until it is settled: %s",
-  (choice) =>
-    Effect.gen(function* () {
-      const { network, home, laptop, desktop } = yield* three;
-      yield* joinAll(home, laptop, desktop);
-      network.offline.add("laptop");
-      yield* laptop.write(".agents/skills/review/SKILL.md", skillText("review", "Laptop."));
-      yield* save(home, "review", skillText("review", "Studio."));
-      yield* has(desktop, "review", skillText("review", "Studio."));
-      network.offline.delete("laptop");
-      yield* laptop.sync.change({ kind: "syncNow" });
-      yield* until(home, ({ sync }) =>
-        Effect.succeed(sync.role === "home" && sync.conflicts.length > 0),
-      );
-      assert.strictEqual(yield* onDisk(laptop, "review"), skillText("review", "Laptop."));
-      assert.strictEqual(yield* onDisk(home, "review"), skillText("review", "Studio."));
+test(
+  "an edit made in two places settles on home's version and keeps the other",
+  Effect.gen(function* () {
+    const { network, home, laptop, desktop } = yield* three;
+    yield* joinAll(home, laptop, desktop);
+    network.offline.add("laptop");
+    yield* laptop.write(".agents/skills/review/SKILL.md", skillText("review", "Laptop."));
+    yield* save(home, "review", skillText("review", "Studio."));
+    network.offline.delete("laptop");
+    yield* laptop.sync.change({ kind: "syncNow" });
+    for (const each of [home, laptop, desktop]) {
+      yield* has(each, "review", skillText("review", "Studio."));
+    }
+    yield* settled(home, laptop, desktop);
+    const conflict = yield* conflictOn(home);
+    const kept = yield* historyOf(home, "review");
+    assert.isTrue(kept.revisions.some((revision) => revision.id === conflict.revisionId));
 
-      yield* save(home, "notes", skillText("notes", "Still syncing."));
-      yield* has(laptop, "notes", skillText("notes", "Still syncing."));
+    yield* home.sync.change({ kind: "restore", revisionId: conflict.revisionId });
+    for (const each of [home, laptop, desktop]) {
+      yield* has(each, "review", skillText("review", "Laptop."));
+    }
+    yield* until(home, ({ sync }) =>
+      Effect.succeed(sync.role === "home" && sync.conflicts.length === 0),
+    );
+  }),
+);
 
-      const conflict = yield* conflictOf(home);
-      yield* home.sync.change({ kind: "resolveConflict", conflictId: conflict!.id, choice });
-      const winner = choice === "computer" ? "Laptop." : "Studio.";
-      for (const each of [home, laptop, desktop]) {
-        yield* has(each, "review", skillText("review", winner));
-        if (choice === "both") {
-          yield* has(each, "review-laptop", skillText("review", "Laptop."));
-        }
-      }
-      yield* settled(home, laptop, desktop);
-    }).pipe(Effect.scoped, Effect.provide(PlatformLayer)),
+test(
+  "a skill deleted on one computer and edited on another stays, with the edit",
+  Effect.gen(function* () {
+    const { network, home, laptop, desktop } = yield* three;
+    yield* joinAll(home, laptop, desktop);
+    network.offline.add("laptop");
+    yield* laptop.write(".agents/skills/review/SKILL.md", skillText("review", "Laptop."));
+    yield* laptop.sync.change({ kind: "delete", id: laptop.skill("notes") });
+    yield* home.sync.change({ kind: "delete", id: home.skill("review") });
+    yield* save(home, "notes", skillText("notes", "Studio."));
+    yield* has(desktop, "review", null);
+    network.offline.delete("laptop");
+    yield* laptop.sync.change({ kind: "syncNow" });
+    for (const each of [home, laptop, desktop]) {
+      yield* has(each, "review", skillText("review", "Laptop."));
+      yield* has(each, "notes", skillText("notes", "Studio."));
+    }
+    yield* settled(home, laptop, desktop);
+  }),
 );
 
 test(
@@ -303,7 +329,7 @@ test(
 
 it.live.each([
   ["a half-written file is finished", true],
-  ["an edit made after a crash becomes a conflict", false],
+  ["an edit made after a crash is kept in History", false],
 ] as const)("after a crash while writing, %s", ([, torn]) =>
   Effect.gen(function* () {
     const { network, home, laptop, desktop } = yield* three;
@@ -345,10 +371,13 @@ it.live.each([
       assert.strictEqual(yield* onDisk(laptop, "review"), next);
       return;
     }
-    yield* until(home, ({ sync }) =>
-      Effect.succeed(sync.role === "home" && sync.conflicts.length === 1),
-    );
-    assert.strictEqual(yield* onDisk(laptop, "review"), found);
+    const conflict = yield* conflictOn(home);
+    const { contents } = yield* Context.get(home.services, SkillLibrary.SkillLibrary).readFile({
+      subject: { kind: "revision", id: conflict.revisionId },
+      path: "SKILL.md",
+    });
+    assert.strictEqual(contents, found);
+    yield* has(laptop, "review", next);
     assert.strictEqual(yield* onDisk(home, "review"), next);
   }).pipe(Effect.scoped, Effect.provide(PlatformLayer)),
 );

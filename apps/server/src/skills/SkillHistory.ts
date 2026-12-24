@@ -49,6 +49,7 @@ export class SkillHistory extends Context.Service<
   SkillHistory,
   {
     readonly list: (subject: string) => ReadonlyArray<StoredRevision>;
+    readonly latest: (subject: string) => StoredRevision | undefined;
     readonly all: () => ReadonlyArray<StoredRevision>;
     readonly get: (id: SkillRevisionId) => StoredRevision | undefined;
     readonly folder: (id: SkillRevisionId) => string;
@@ -119,11 +120,13 @@ const make = Effect.gen(function* () {
 
   const folder = (id: SkillRevisionId) => path.join(root, id, "files");
   const list = (subject: string) => revisions.filter((entry) => entry.subject === subject);
+  const latest = (subject: string) =>
+    revisions.find((entry) => entry.subject === subject && entry.revision.reason !== "conflict");
   const get = (id: SkillRevisionId) => revisions.find((entry) => entry.revision.id === id);
 
   const describe = Effect.fnUntraced(function* (input: Omit<RecordInput, "files">) {
     const { id, at } = yield* newId;
-    const previous = list(input.subject)[0];
+    const previous = latest(input.subject);
     const fileHashes = Object.fromEntries(
       input.tree.files.map((file) => [file.path, `${file.hash}${file.executable ? "x" : ""}`]),
     );
@@ -171,16 +174,15 @@ const make = Effect.gen(function* () {
 
   const record: SkillHistory["Service"]["record"] = Effect.fn("SkillHistory.record")(
     function* (input) {
-      const latest = list(input.subject)[0];
+      const previous = latest(input.subject);
       if (
-        latest !== undefined &&
-        latest.revision.hash === input.tree.hash &&
-        latest.revision.name === input.name &&
-        latest.revision.reason !== "deleted" &&
-        latest.revision.reason !== "conflict" &&
+        previous !== undefined &&
+        previous.revision.hash === input.tree.hash &&
+        previous.revision.name === input.name &&
+        previous.revision.reason !== "deleted" &&
         input.reason !== "conflict"
       ) {
-        return latest;
+        return previous;
       }
       const stored = yield* describe(input);
       yield* trees.write(folder(stored.revision.id), undefined, input.files);
@@ -243,6 +245,7 @@ const make = Effect.gen(function* () {
 
   return SkillHistory.of({
     list,
+    latest,
     all: () => revisions,
     get,
     folder,

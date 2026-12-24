@@ -104,7 +104,7 @@ export type LibraryInstructions = typeof LibraryInstructions.Type;
 export const SkillSyncProblem = Schema.Struct({
   itemId: SkillItemId,
   name: Schema.String,
-  state: Schema.Literals(["waiting", "conflict", "blocked", "failed"]),
+  state: Schema.Literals(["waiting", "blocked", "failed"]),
   reason: Schema.optional(Schema.String),
 });
 export type SkillSyncProblem = typeof SkillSyncProblem.Type;
@@ -122,14 +122,11 @@ export type SkillSyncComputer = typeof SkillSyncComputer.Type;
 export const SkillSyncConflict = Schema.Struct({
   id: TrimmedNonEmptyString,
   itemId: SkillItemId,
-  kind: Schema.Literals(["skill", "instructions"]),
   name: Schema.String,
   environmentId: EnvironmentId,
   computer: Schema.String,
   at: IsoDateTime,
-  homeRevisionId: Schema.NullOr(SkillRevisionId),
-  theirRevisionId: SkillRevisionId,
-  files: Schema.Array(Schema.String),
+  revisionId: SkillRevisionId,
 });
 export type SkillSyncConflict = typeof SkillSyncConflict.Type;
 
@@ -275,9 +272,8 @@ export const SkillsChangeInput = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("forgetComputer"), environmentId: EnvironmentId }),
   Schema.Struct({ kind: Schema.Literal("replaceBlocked"), itemId: SkillItemId }),
   Schema.Struct({
-    kind: Schema.Literal("resolveConflict"),
-    conflictId: TrimmedNonEmptyString,
-    choice: Schema.Literals(["home", "computer", "both"]),
+    kind: Schema.Literal("dismissConflicts"),
+    conflictIds: Schema.Array(TrimmedNonEmptyString),
   }),
   Schema.Struct({ kind: Schema.Literal("syncNow") }),
 ]);
@@ -364,7 +360,6 @@ export const SkillSyncManifest = Schema.Struct({
   generation: NonNegativeInt,
   items: Schema.Array(SkillItemHead),
   discard: Schema.Record(Schema.String, Schema.String),
-  conflicts: Schema.Record(Schema.String, Schema.String),
 });
 export type SkillSyncManifest = typeof SkillSyncManifest.Type;
 

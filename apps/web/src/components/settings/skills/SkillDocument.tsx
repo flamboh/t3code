@@ -1,8 +1,6 @@
 import {
-  askAgentPrompt,
   editText,
   isUnsaved,
-  itemConflicts,
   itemStatus,
   openText,
   type SavedText,
@@ -44,15 +42,12 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import { ConfirmDialog } from "./ConfirmDialog";
 import {
   AgentIcons,
-  AskAgent,
   DocumentFrame,
   type EditorMode,
   EditorToolbar,
   StatusLine,
   TextEditor,
 } from "./DocumentParts";
-import { SideBySide } from "./SideBySide";
-import { SkillConflict } from "./SkillConflict";
 import { NameDialog } from "./SkillDialogs";
 import { HistoryButton } from "./SkillHistory";
 import {
@@ -95,61 +90,6 @@ type OpenDialog =
   | "discard"
   | "keepCopy"
   | null;
-
-export function ChangedElsewhere({
-  theirs,
-  mine,
-  busy,
-  onKeepMine,
-  onUseTheirs,
-}: {
-  readonly theirs: string;
-  readonly mine: string;
-  readonly busy: boolean;
-  readonly onKeepMine: () => void;
-  readonly onUseTheirs: () => void;
-}) {
-  const [whole, setWhole] = useState(false);
-  return (
-    <section className="@container/versions space-y-3 rounded-xl border border-warning/32 bg-warning-surface p-3">
-      <div className="flex items-start gap-2 text-sm">
-        <TriangleAlertIcon aria-hidden className="mt-0.5 size-4 shrink-0 text-warning" />
-        <div>
-          <h3 className="font-medium text-warning-foreground">
-            <T>This file changed while you were editing</T>
-          </h3>
-          <p className="text-xs text-muted-foreground">
-            <T>Nothing was saved yet. Pick the version to keep.</T>
-          </p>
-        </div>
-      </div>
-      <SideBySide
-        whole={whole}
-        left={{
-          title: <T>Your edits</T>,
-          version: { kind: "text", text: mine },
-          action: (
-            <Button size="xs" variant="outline" disabled={busy} onClick={onKeepMine}>
-              <T>Keep mine</T>
-            </Button>
-          ),
-        }}
-        right={{
-          title: <T>Saved version</T>,
-          version: { kind: "text", text: theirs },
-          action: (
-            <Button size="xs" variant="outline" disabled={busy} onClick={onUseTheirs}>
-              <T>Use the saved one</T>
-            </Button>
-          ),
-        }}
-      />
-      <Button size="xs" variant="ghost-muted" onClick={() => setWhole(!whole)}>
-        {whole ? <T>Show changes only</T> : <T>Show whole files</T>}
-      </Button>
-    </section>
-  );
-}
 
 function SkillFacts({
   library,
@@ -257,9 +197,6 @@ export function SkillDocument({
   const [path, setPath] = useState(SKILL_FILE);
   const [addedPath, setAddedPath] = useState<string | null>(null);
   const [dialog, setDialog] = useState<OpenDialog>(null);
-  const [clash, setClash] = useState<{ readonly path: string; readonly theirs: SavedText } | null>(
-    null,
-  );
   const paths = skill.files.map((entry) => entry.path);
   const activePath = paths.includes(path) || path === addedPath ? path : SKILL_FILE;
   const file = useEnvironmentQuery(
@@ -285,13 +222,9 @@ export function SkillDocument({
   const shown = saved ?? draft?.base ?? null;
   const open = shown === null ? null : openText(draft, shown);
   const markdown = activePath.toLowerCase().endsWith(".md");
-  const conflicts = itemConflicts(state, skill.itemId);
-  const pickFile = (next: string) => {
-    setPath(next);
-    setClash(null);
-  };
 
-  const saveFile = async (key: string, entry: TextDraft, hash: string | null) => {
+  const saveFile = async (key: string, entry: TextDraft) => {
+    const { hash } = entry.base;
     const filePath = key.slice(prefix.length);
     const outcome = await change(environmentId, {
       kind: "writeFile",
@@ -322,35 +255,35 @@ export function SkillDocument({
       }),
       m,
     );
-    if (now.ok && now.value.contents !== null) {
-      setClash({
-        path: filePath,
-        theirs: { contents: now.value.contents, hash: now.value.hash },
-      });
-    } else if (!now.ok && now.reason === "notFound") {
-      setClash({ path: filePath, theirs: { contents: "", hash: null } });
-    } else {
+    const newest: SavedText | null =
+      now.ok && now.value.contents !== null
+        ? { contents: now.value.contents, hash: now.value.hash }
+        : !now.ok && now.reason === "notFound"
+          ? { contents: "", hash: null }
+          : null;
+    if (newest === null) {
       failureToast(
         gt`Could not save ${{ file: filePath }}`,
         now.ok ? outcome.message : now.message,
       );
+      return false;
     }
+    store.write(key, (current) => ({
+      contents: current?.contents ?? entry.contents,
+      base: newest,
+    }));
+    failureToast(
+      gt`${{ name: filePath === SKILL_FILE ? skill.name : filePath }} changed while you were editing`,
+      gt`Your text is still here, but not saved. Save again to use it, or discard it to see the new version. History keeps both.`,
+    );
     return false;
   };
   const save = () =>
     run("save", async () => {
-      setClash(null);
       for (const [key, entry] of unsaved) {
-        if (!(await saveFile(key, entry, entry.base.hash))) return;
+        if (!(await saveFile(key, entry))) return;
       }
     });
-  const keepMine = async () => {
-    if (clash === null) return;
-    const key = `${prefix}${clash.path}`;
-    const mine = store.drafts[key];
-    if (mine === undefined) return;
-    if (await run("save", () => saveFile(key, mine, clash.theirs.hash))) setClash(null);
-  };
   const update = async (discardEdits: boolean) => {
     const outcome = skillCommandOutcome(
       await run("update", () =>
@@ -395,7 +328,7 @@ export function SkillDocument({
       return;
     }
     store.drop([activeKey]);
-    pickFile(SKILL_FILE);
+    setPath(SKILL_FILE);
   };
 
   const status = itemStatus(state, skill.itemId, locale, m);
@@ -406,7 +339,7 @@ export function SkillDocument({
       unsavedPaths={unsavedPaths}
       editable={editable}
       busy={busy}
-      onPick={pickFile}
+      onPick={setPath}
       onDialog={setDialog}
     />
   );
@@ -426,19 +359,12 @@ export function SkillDocument({
       saving={pending === "save"}
       onSave={() => void save()}
       onDiscard={() => {
-        setClash(null);
         store.drop(unsaved.map(([key]) => key));
+        file.refresh();
       }}
       onBack={onBack}
       actions={
         <>
-          <AskAgent
-            library={library}
-            title={gt`What should it do with ${{ skill: skill.name }}?`}
-            promptFor={(request) =>
-              askAgentPrompt({ state, request, skill, instructionsPath: null })
-            }
-          />
           <HistoryButton
             library={library}
             subject={{ kind: "skill", id: skill.id }}
@@ -474,9 +400,6 @@ export function SkillDocument({
         </>
       }
     >
-      {conflicts.map((conflict) => (
-        <SkillConflict key={conflict.id} library={library} conflict={conflict} dirty={dirty} />
-      ))}
       {skill.sameNameIds.length > 0 ? (
         <Alert variant="warning">
           <TriangleAlertIcon aria-hidden />
@@ -522,19 +445,6 @@ export function SkillDocument({
           </AlertAction>
         </Alert>
       ) : null}
-      {clash === null || clash.path !== activePath || draft === undefined ? null : (
-        <ChangedElsewhere
-          theirs={clash.theirs.contents}
-          mine={draft.contents}
-          busy={busy}
-          onKeepMine={() => void keepMine()}
-          onUseTheirs={() => {
-            setClash(null);
-            store.drop([activeKey]);
-            file.refresh();
-          }}
-        />
-      )}
       <header className="space-y-1.5">
         <h2 dir="ltr" className="text-xl font-semibold wrap-anywhere">
           {skill.name}
@@ -632,7 +542,7 @@ export function SkillDocument({
             if (!outcome.ok) return outcome.message;
             if (dialog === "renameFile") store.move(activeKey, `${prefix}${value}`);
             setAddedPath(value);
-            pickFile(value);
+            setPath(value);
             return null;
           }}
           onClose={() => setDialog(null)}

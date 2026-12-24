@@ -1,6 +1,6 @@
 import {
+  conflictNotice,
   missingSkillsText,
-  orphanConflicts,
   skillKey,
   skillLibraries,
   type TextDraft,
@@ -30,7 +30,7 @@ import { serverEnvironment } from "~/state/server";
 import { ComputersView } from "./ComputersView";
 import type { EditorMode } from "./DocumentParts";
 import { InstructionsDocument } from "./InstructionsDocument";
-import { SkillConflict } from "./SkillConflict";
+import { ConflictToast } from "./ConflictToast";
 import { type AddDialog, AddSkillDialogs } from "./SkillDialogs";
 import { type DraftStore, SkillDocument } from "./SkillDocument";
 import { type OpenItem, SkillsList } from "./SkillsList";
@@ -166,6 +166,7 @@ function LibraryPicker({
 
 export function SkillsLibrary() {
   const gt = useGT();
+  const m = useMessages();
   const machines = useSkillMachines();
   const primaryId = usePrimaryEnvironmentId();
   const { choices, loading } = skillLibraries(machines, primaryId);
@@ -219,17 +220,6 @@ export function SkillsLibrary() {
     shown?.kind === "skill"
       ? state.skills.find((entry) => skillKey(entry) === shown.key || entry.id === shown.key)
       : undefined;
-  const conflict =
-    shown?.kind === "conflict"
-      ? orphanConflicts(state).find((entry) => entry.id === shown.id)
-      : undefined;
-  const openByItem = (itemId: string) => {
-    const text = state.instructions.texts.find((entry) => entry.itemId === itemId);
-    const lost = orphanConflicts(state).find((entry) => entry.itemId === itemId);
-    if (text !== undefined) openItem({ kind: "instructions", part: text.part });
-    else if (lost !== undefined) openItem({ kind: "conflict", id: lost.id });
-    else openSkill(itemId);
-  };
   const deleted = (name: string) => {
     setOpen(null);
     setShowDocument(false);
@@ -260,10 +250,20 @@ export function SkillsLibrary() {
       ? state.sync.computers.map((computer) => computer.environmentId)
       : []),
   ]);
+  const notice = library.canChange
+    ? conflictNotice(state, library.computers, library.locale, m)
+    : null;
   const documentProps = { library, store, mode, onModeChange: setMode, onBack: back };
 
   return (
     <div className="@container/library flex min-h-0 min-w-0 flex-1 flex-col">
+      {notice === null ? null : (
+        <ConflictToast
+          key={`${environmentId}:${notice.key}`}
+          environmentId={environmentId}
+          notice={notice}
+        />
+      )}
       {machines
         .filter((machine) => machine.connected && members.has(machine.environmentId))
         .map((machine) => (
@@ -323,7 +323,7 @@ export function SkillsLibrary() {
               onOpenShared={() => openItem({ kind: "instructions", part: SHARED })}
             />
           ) : shown?.kind === "computers" ? (
-            <ComputersView library={library} onOpenItem={openByItem} onBack={back} />
+            <ComputersView library={library} onBack={back} />
           ) : (
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
               <div className="px-3 pt-2 @2xl/library:hidden">
@@ -336,33 +336,19 @@ export function SkillsLibrary() {
                   <ChevronLeftIcon className="rtl:-scale-x-100" />
                 </Button>
               </div>
-              {conflict !== undefined ? (
-                <div className="mx-auto w-full max-w-3xl overflow-y-auto px-4 py-5">
-                  <SkillConflict
-                    library={library}
-                    conflict={conflict}
-                    dirty={false}
-                    onSettled={() => {
-                      setOpen(null);
-                      setShowDocument(false);
-                    }}
-                  />
-                </div>
-              ) : (
-                <Empty>
-                  <EmptyHeader>
-                    <EmptyTitle>
-                      <T>Your skills and instructions</T>
-                    </EmptyTitle>
-                    <EmptyDescription>
-                      <T>
-                        Skills are steps your agents follow for a task. Pick one from the list, or
-                        add one.
-                      </T>
-                    </EmptyDescription>
-                  </EmptyHeader>
-                </Empty>
-              )}
+              <Empty>
+                <EmptyHeader>
+                  <EmptyTitle>
+                    <T>Your skills and instructions</T>
+                  </EmptyTitle>
+                  <EmptyDescription>
+                    <T>
+                      Skills are steps your agents follow for a task. Pick one from the list, or add
+                      one.
+                    </T>
+                  </EmptyDescription>
+                </EmptyHeader>
+              </Empty>
             </div>
           )}
         </main>

@@ -8,8 +8,8 @@ import {
 } from "@t3tools/client-runtime/skill-library";
 import type { ProviderDriverKind } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
-import { BotIcon, ChevronDownIcon, ChevronLeftIcon } from "lucide-react";
-import { Fragment, type ReactElement, type ReactNode, useState } from "react";
+import { ChevronDownIcon, ChevronLeftIcon } from "lucide-react";
+import { Fragment, type ReactNode } from "react";
 
 import ChatMarkdown from "~/components/ChatMarkdown";
 import { ProviderInstanceIcon } from "~/components/chat/ProviderInstanceIcon";
@@ -18,12 +18,10 @@ import { Button, InlineButton } from "~/components/ui/button";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "~/components/ui/popover";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import { Spinner } from "~/components/ui/spinner";
-import { Textarea } from "~/components/ui/textarea";
 import { Toggle, ToggleGroup } from "~/components/ui/toggle-group";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { cn } from "~/lib/utils";
-import { useAskAgent } from "./useAskAgent";
-import { type OpenLibrary, usePending } from "./useSkillLibrary";
+import type { OpenLibrary } from "./useSkillLibrary";
 
 const TONE_DOT: Record<StatusTone, string> = {
   good: "bg-success",
@@ -134,77 +132,6 @@ export function StatusLine({
             </li>
           ))}
         </ul>
-      </PopoverPopup>
-    </Popover>
-  );
-}
-
-export function AskAgent({
-  library,
-  title,
-  promptFor,
-  trigger,
-}: {
-  readonly library: OpenLibrary;
-  readonly title: string;
-  readonly promptFor: (request: string) => string;
-  readonly trigger?: ReactElement;
-}) {
-  const gt = useGT();
-  const [open, setOpen] = useState(false);
-  const [request, setRequest] = useState("");
-  const { pending, run } = usePending();
-  const { available, ask } = useAskAgent(library.environmentId);
-  if (!available) return null;
-  const ideas = [gt`Make it shorter`, gt`Check it for mistakes`, gt`Test it on a real task`];
-  return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger
-        render={
-          trigger ?? (
-            <Button size="sm" variant="outline">
-              <BotIcon />
-              <T>Ask an agent</T>
-            </Button>
-          )
-        }
-      />
-      <PopoverPopup align="end" width="md">
-        <form
-          className="space-y-3"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (request.trim() !== "" && pending === null) {
-              void run("ask", () => ask(promptFor(request)));
-            }
-          }}
-        >
-          <PopoverTitle>{title}</PopoverTitle>
-          <Textarea
-            size="sm"
-            rows={3}
-            aria-label={gt`Request`}
-            placeholder={gt`Add a step about screenshots`}
-            value={request}
-            onChange={(event) => setRequest(event.target.value)}
-          />
-          <div className="flex flex-wrap gap-1.5">
-            {ideas.map((idea) => (
-              <Button key={idea} size="xs" variant="outline" onClick={() => setRequest(idea)}>
-                {idea}
-              </Button>
-            ))}
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <p className="text-xs text-muted-foreground">
-              <T>Opens a new thread. You pick the agent there.</T>
-            </p>
-            <Button type="submit" size="sm" disabled={request.trim() === "" || pending !== null}>
-              {pending === null ? null : <Spinner size="sm" />}
-              <T>Continue</T>
-            </Button>
-          </div>
-        </form>
       </PopoverPopup>
     </Popover>
   );
@@ -398,6 +325,6 @@ export function DiffView({ lines }: { readonly lines: ReadonlyArray<DiffLine> })
   );
 }
 
-export function LineGap() {
+function LineGap() {
   return <div aria-hidden className="mx-3 my-1.5 border-t border-dashed border-border" />;
 }

@@ -101,12 +101,10 @@ function Problems({
   library,
   environmentId,
   problems,
-  onOpenItem,
 }: {
   readonly library: OpenLibrary;
   readonly environmentId: EnvironmentId;
   readonly problems: ReadonlyArray<ComputerProblem>;
-  readonly onOpenItem: (itemId: string) => void;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -132,11 +130,7 @@ function Problems({
               <p className="wrap-anywhere">{problem.reason}</p>
             )}
           </div>
-          {problem.state === "conflict" && library.state.sync.role === "home" ? (
-            <Button size="xs" variant="outline" onClick={() => onOpenItem(problem.itemId)}>
-              <T>Choose a version</T>
-            </Button>
-          ) : problem.state === "blocked" ? (
+          {problem.state === "blocked" ? (
             reachable ? (
               <Button
                 size="xs"
@@ -272,12 +266,10 @@ function JoinedComputer({
   library,
   sync,
   computer,
-  onOpenItem,
 }: {
   readonly library: OpenLibrary;
   readonly sync: HomeSync;
   readonly computer: SkillSyncComputer;
-  readonly onOpenItem: (itemId: string) => void;
 }) {
   const gt = useGT();
   const ago = useAgo();
@@ -346,12 +338,7 @@ function JoinedComputer({
       {computer.error === null ? null : (
         <p className="mt-1 text-xs text-warning-foreground wrap-anywhere">{computer.error}</p>
       )}
-      <Problems
-        library={library}
-        environmentId={environmentId}
-        problems={problems}
-        onOpenItem={onOpenItem}
-      />
+      <Problems library={library} environmentId={environmentId} problems={problems} />
       <ConfirmDialog
         open={dialog === "remove"}
         title={gt`Remove ${{ computer: label }} from the library?`}
@@ -432,11 +419,9 @@ function FollowNewHome({
 function ComputerSection({
   library,
   sync,
-  onOpenItem,
 }: {
   readonly library: OpenLibrary;
   readonly sync: ComputerSync;
-  readonly onOpenItem: (itemId: string) => void;
 }) {
   const gt = useGT();
   const ago = useAgo();
@@ -502,12 +487,7 @@ function ComputerSection({
             ) : undefined
           }
         >
-          <Problems
-            library={library}
-            environmentId={environmentId}
-            problems={problems}
-            onOpenItem={onOpenItem}
-          />
+          <Problems library={library} environmentId={environmentId} problems={problems} />
         </ComputerRow>
       </ul>
       <ConfirmDialog
@@ -529,11 +509,9 @@ function ComputerSection({
 function HomeSection({
   library,
   sync,
-  onOpenItem,
 }: {
   readonly library: OpenLibrary;
   readonly sync: HomeSync;
-  readonly onOpenItem: (itemId: string) => void;
 }) {
   const gt = useGT();
   const { pending, busy, act } = useComputerAction();
@@ -541,7 +519,7 @@ function HomeSection({
   return (
     <>
       <p className="text-sm text-muted-foreground">
-        {gt`Your library lives on ${{ computer: state.computer }}. The others follow it, and an edit on any of them reaches all.`}
+        {gt`Your library lives on ${{ computer: state.computer }}. Edit a skill on any computer and all of them get it. If one skill is edited in two places at the same time, the version from ${{ computer: state.computer }} wins and the other goes to History.`}
       </p>
       <ul className="divide-y divide-border/60 rounded-lg border border-border">
         <ComputerRow
@@ -570,7 +548,6 @@ function HomeSection({
             library={library}
             sync={sync}
             computer={computer}
-            onOpenItem={onOpenItem}
           />
         ))}
       </ul>
@@ -627,11 +604,19 @@ function Others({ library }: { readonly library: OpenLibrary }) {
   if (others.length === 0) return null;
   const canChange = (environmentId: EnvironmentId) =>
     library.machines.some((entry) => entry.environmentId === environmentId && entry.canChange);
+  const [firstJoinable, ...moreJoinable] = others.filter(
+    ({ environmentId, kind }) => kind === "canJoin" && canChange(environmentId),
+  );
   return (
     <section className="space-y-1.5">
-      <h3 className="text-sm font-medium">
-        <T>Other computers</T>
-      </h3>
+      <div className="flex min-h-7 items-center justify-between gap-2">
+        <h3 className="text-sm font-medium">
+          <T>Other computers</T>
+        </h3>
+        {firstJoinable !== undefined && moreJoinable.length > 0 ? (
+          <JoinButton library={library} computers={[firstJoinable, ...moreJoinable]} />
+        ) : null}
+      </div>
       <ul className="divide-y divide-border/60 rounded-lg border border-border">
         {others.map(({ environmentId, label, kind, state, error }) => {
           const sync = state?.sync;
@@ -654,7 +639,7 @@ function Others({ library }: { readonly library: OpenLibrary }) {
               note={note}
               actions={
                 !canChange(environmentId) ? undefined : kind === "canJoin" ? (
-                  <JoinButton library={library} environmentId={environmentId} computer={label} />
+                  <JoinButton library={library} computers={[{ environmentId, label }]} />
                 ) : kind === "canBeHome" ? (
                   <Button
                     size="xs"
@@ -676,11 +661,9 @@ function Others({ library }: { readonly library: OpenLibrary }) {
 
 export function ComputersView({
   library,
-  onOpenItem,
   onBack,
 }: {
   readonly library: OpenLibrary;
-  readonly onOpenItem: (itemId: string) => void;
   readonly onBack: () => void;
 }) {
   const gt = useGT();
@@ -695,14 +678,14 @@ export function ComputersView({
       <ScrollArea radius="none" focusRing={false}>
         <div className="mx-auto w-full max-w-3xl space-y-5 px-4 py-5 @2xl/library:px-8">
           <h2 className="text-xl font-semibold">
-            <T>Computers</T>
+            <T context="keeping skills the same on all computers">Sync</T>
           </h2>
           {sync.role === "off" ? (
             <OffSection library={library} notice={sync.notice} />
           ) : sync.role === "home" ? (
-            <HomeSection library={library} sync={sync} onOpenItem={onOpenItem} />
+            <HomeSection library={library} sync={sync} />
           ) : (
-            <ComputerSection library={library} sync={sync} onOpenItem={onOpenItem} />
+            <ComputerSection library={library} sync={sync} />
           )}
           <Others library={library} />
         </div>

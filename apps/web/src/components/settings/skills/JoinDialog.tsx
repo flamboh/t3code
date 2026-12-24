@@ -1,8 +1,10 @@
+import { formatConjunctionList } from "@t3tools/client-runtime/list-format";
 import {
   agentName,
   itemLabel,
   joinGroups,
   joinInput,
+  type NamedComputer,
   skillCommandOutcome,
 } from "@t3tools/client-runtime/skill-library";
 import type {
@@ -32,7 +34,7 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import { AgentIcon } from "./DocumentParts";
 import { ScriptsBadge } from "./SkillDialogs";
 import { useFullAccessLinks } from "./useFullAccessLinks";
-import { type OpenLibrary, usePending, useSkillChange } from "./useSkillLibrary";
+import { failureToast, type OpenLibrary, usePending, useSkillChange } from "./useSkillLibrary";
 
 const toggled = <Value,>(values: ReadonlySet<Value>, value: Value, on: boolean) =>
   new Set(on ? [...values, value] : [...values].filter((entry) => entry !== value));
@@ -205,14 +207,18 @@ function Preview({
   );
 }
 
+interface Joining extends NamedComputer {
+  readonly preview: SkillsJoinPreviewResult;
+  readonly kept: ReadonlySet<string>;
+  readonly shared: ReadonlySet<ProviderDriverKind>;
+}
+
 export function JoinButton({
   library,
-  environmentId,
-  computer,
+  computers,
 }: {
   readonly library: OpenLibrary;
-  readonly environmentId: EnvironmentId;
-  readonly computer: string;
+  readonly computers: readonly [NamedComputer, ...ReadonlyArray<NamedComputer>];
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -221,46 +227,94 @@ export function JoinButton({
   const { pending, busy, run } = usePending();
   const homeEnvironmentId = library.environmentId;
   const home = library.state.computer;
-  const links = useFullAccessLinks([environmentId], homeEnvironmentId);
+  const [firstComputer, ...moreComputers] = computers;
+  const links = useFullAccessLinks(
+    [firstComputer.environmentId, ...moreComputers.map((computer) => computer.environmentId)],
+    homeEnvironmentId,
+  );
   const [open, setOpen] = useState(false);
-  const [preview, setPreview] = useState<SkillsJoinPreviewResult | null>(null);
+  const [joining, setJoining] = useState<ReadonlyArray<Joining> | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
-  const [kept, setKept] = useState<ReadonlySet<string>>(new Set());
-  const [shared, setShared] = useState<ReadonlySet<ProviderDriverKind>>(new Set());
-  const [linkGone, setLinkGone] = useState(false);
-  const linked = links.unlinked.length === 0 && !linkGone;
+  const [linksGone, setLinksGone] = useState<ReadonlySet<EnvironmentId>>(new Set());
+  const needsLink = (environmentId: EnvironmentId) =>
+    linksGone.has(environmentId) || links.unlinked.includes(environmentId);
+  const unlinked = computers.filter((computer) => needsLink(computer.environmentId));
+  const linked = unlinked.length === 0;
+  const listOf = (entries: ReadonlyArray<NamedComputer>) =>
+    formatConjunctionList(
+      entries.map((entry) => entry.label),
+      library.locale,
+      m,
+    );
+  const names = listOf(computers);
+  const action = moreComputers.length > 0 ? gt`Add all` : gt`Add ${{ computer: names }}`;
   const look = () =>
     run("look", async () => {
       setFailure(null);
-      if (!linked) {
+      const gone = new Set(linksGone);
+      for (const { environmentId, label } of unlinked) {
         const problem = await links.linkFrom(environmentId);
         if (problem !== null) {
-          setFailure(problem);
+          setFailure(`${label}: ${problem}`);
           return;
         }
-        setLinkGone(false);
+        gone.delete(environmentId);
+        setLinksGone(new Set(gone));
       }
-      const outcome = skillCommandOutcome(
-        await previewJoin({ environmentId, input: { homeEnvironmentId } }),
-        m,
-      );
-      if (outcome.ok) setPreview(outcome.value);
-      else if (outcome.reason === "notLinked") setLinkGone(true);
-      else setFailure(outcome.message);
+      const found: Array<Joining> = [];
+      for (const { environmentId, label } of computers) {
+        const outcome = skillCommandOutcome(
+          await previewJoin({ environmentId, input: { homeEnvironmentId } }),
+          m,
+        );
+        if (outcome.ok) {
+          found.push({
+            environmentId,
+            label,
+            preview: outcome.value,
+            kept: new Set(),
+            shared: new Set(),
+          });
+        } else {
+          if (outcome.reason === "notLinked") setLinksGone(new Set([...gone, environmentId]));
+          else setFailure(`${label}: ${outcome.message}`);
+          return;
+        }
+      }
+      setJoining(found);
     });
-  const join = async () => {
-    if (preview === null) return;
-    setFailure(null);
-    const outcome = await run("join", () =>
-      change(environmentId, joinInput(preview, homeEnvironmentId, kept, shared)),
+  const adjust = (environmentId: EnvironmentId, patch: Partial<Joining>) =>
+    setJoining(
+      (current) =>
+        current?.map((entry) =>
+          entry.environmentId === environmentId ? { ...entry, ...patch } : entry,
+        ) ?? null,
     );
-    if (!outcome.ok) {
-      setFailure(outcome.message);
-      return;
-    }
-    setOpen(false);
-    toastManager.add({ type: "success", title: gt`${{ computer }} now gets your library` });
-  };
+  const join = () =>
+    run("join", async () => {
+      if (joining === null) return;
+      setFailure(null);
+      const joined: Array<Joining> = [];
+      const failed: Array<string> = [];
+      for (const entry of joining) {
+        const outcome = await change(
+          entry.environmentId,
+          joinInput(entry.preview, homeEnvironmentId, entry.kept, entry.shared),
+        );
+        if (outcome.ok) joined.push(entry);
+        else failed.push(`${entry.label}: ${outcome.message}`);
+      }
+      if (joined.length === 0) {
+        setFailure(failed.join(" "));
+        return;
+      }
+      setOpen(false);
+      toastManager.add({
+        type: "success",
+        title: gt`Added to your library: ${{ computers: listOf(joined) }}`,
+      });
+      if (failed.length > 0) failureToast(gt`Could not add every computer`, failed.join(" "));
+    });
   return (
     <>
       <Button
@@ -268,14 +322,12 @@ export function JoinButton({
         variant="outline"
         onClick={() => {
           setOpen(true);
-          setPreview(null);
+          setJoining(null);
           setFailure(null);
-          setKept(new Set());
-          setShared(new Set());
           if (!links.loading && linked) void look();
         }}
       >
-        {gt`Add ${{ computer }}`}
+        {action}
       </Button>
       <Dialog
         open={open}
@@ -285,34 +337,43 @@ export function JoinButton({
       >
         <DialogPopup className="max-w-xl">
           <DialogHeader>
-            <DialogTitle>{gt`Add ${{ computer }} to your library`}</DialogTitle>
+            <DialogTitle>{gt`Add ${{ computers: names }} to your library`}</DialogTitle>
             <DialogDescription>
-              {preview === null ? (
+              {joining === null ? (
                 <T>You see every change before anything is written there.</T>
               ) : (
-                gt`This is what changes on ${{ computer }}. After that it stays in step with ${{ home }}.`
+                gt`This is what changes on ${{ computers: names }}. After that, an edit on any computer reaches all of them.`
               )}
             </DialogDescription>
           </DialogHeader>
           <DialogPanel>
-            {preview !== null ? (
-              <Preview
-                library={library}
-                preview={preview}
-                computer={computer}
-                kept={kept}
-                shared={shared}
-                onKept={setKept}
-                onShared={setShared}
-              />
+            {joining !== null ? (
+              joining.map((entry) => (
+                <section key={entry.environmentId} className="space-y-4">
+                  {joining.length > 1 ? (
+                    <h3 dir="auto" className="text-base font-semibold">
+                      {entry.label}
+                    </h3>
+                  ) : null}
+                  <Preview
+                    library={library}
+                    preview={entry.preview}
+                    computer={entry.label}
+                    kept={entry.kept}
+                    shared={entry.shared}
+                    onKept={(kept) => adjust(entry.environmentId, { kept })}
+                    onShared={(shared) => adjust(entry.environmentId, { shared })}
+                  />
+                </section>
+              ))
             ) : pending === "look" ? (
               <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
                 <Spinner size="sm" />
-                <T>Comparing the two computers…</T>
+                <T>Comparing the skills…</T>
               </p>
             ) : linked || links.loading ? null : (
               <p className="text-sm">
-                {gt`${{ computer }} needs a link to ${{ home }} first. The link gives ${{ computer }} full access to ${{ home }}: agents there can read files and run commands on ${{ home }}. You can remove it later under Settings, Connections.`}
+                {gt`This first links ${{ computers: listOf(unlinked) }} to ${{ home }} with full access: agents there can read files and run commands on ${{ home }}. You can remove a link later under Settings, Connections.`}
               </p>
             )}
             {failure === null ? null : (
@@ -325,14 +386,14 @@ export function JoinButton({
             <Button variant="outline" disabled={busy} onClick={() => setOpen(false)}>
               <T>Cancel</T>
             </Button>
-            {preview === null ? (
+            {joining === null ? (
               <Button disabled={busy || links.loading} onClick={() => void look()}>
                 {linked ? <T>See what changes</T> : <T>Link and see what changes</T>}
               </Button>
             ) : (
               <Button disabled={busy} onClick={() => void join()}>
                 {busy ? <Spinner size="sm" /> : null}
-                {gt`Add ${{ computer }}`}
+                {action}
               </Button>
             )}
           </DialogFooter>

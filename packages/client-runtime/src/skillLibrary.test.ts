@@ -9,7 +9,6 @@ import { mSource } from "gt-i18n";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  compareTexts,
   diffTexts,
   editText,
   itemStatus,
@@ -138,10 +137,6 @@ describe("text drafts", () => {
 
 describe("comparing texts", () => {
   it("marks only the lines that differ", () => {
-    const changed = (lines: ReadonlyArray<{ changed: boolean; text: string }>) =>
-      lines.filter((line) => line.changed).map((line) => line.text);
-    const { left, right } = compareTexts("a\nb\nc\nd\n", "a\nc\nx\nd\n");
-    expect([changed(left), changed(right)]).toEqual([["b"], ["x"]]);
     expect(diffTexts("a\nb\nc", "a\nB\nc").map(({ kind, text }) => `${kind} ${text}`)).toEqual([
       "same a",
       "removed b",
@@ -153,8 +148,11 @@ describe("comparing texts", () => {
   it("stays quick on two large files with nothing in common", () => {
     const lines = (word: string) =>
       Array.from({ length: 20_000 }, (_, index) => `${word} ${index}`).join("\n");
-    const { left } = compareTexts(`same\n${lines("a")}\nend`, `same\n${lines("b")}\nend`);
-    expect(left.filter((line) => !line.changed).map((line) => line.text)).toEqual(["same", "end"]);
+    const diff = diffTexts(`same\n${lines("a")}\nend`, `same\n${lines("b")}\nend`);
+    expect(diff.filter((line) => line.kind === "same").map((line) => line.text)).toEqual([
+      "same",
+      "end",
+    ]);
   });
 });
 
@@ -199,9 +197,9 @@ it("adds up uses from every computer", () => {
   expect(sumSkillUses([null])).toBeNull();
 });
 
-it("puts a conflict ahead of a computer that is only offline", () => {
+it("puts a skill that is stuck ahead of a computer that is only offline", () => {
   const itemId = SkillItemId.make("1");
-  const computer = (id: string, online: boolean, state: "waiting" | "conflict") => ({
+  const computer = (id: string, online: boolean, state: "waiting" | "blocked") => ({
     environmentId: EnvironmentId.make(id),
     label: id,
     online,
@@ -212,10 +210,10 @@ it("puts a conflict ahead of a computer that is only offline", () => {
   const state = library("server", {
     role: "home",
     conflicts: [],
-    computers: [computer("laptop", false, "waiting"), computer("desk", true, "conflict")],
+    computers: [computer("laptop", false, "waiting"), computer("desk", true, "blocked")],
   });
   expect(itemStatus(state, itemId, "en", mSource)).toMatchObject({
     tone: "warning",
-    text: "desk has a different version.",
+    text: "Not synced to desk. Open this for the reason.",
   });
 });

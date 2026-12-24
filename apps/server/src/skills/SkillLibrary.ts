@@ -17,7 +17,6 @@ import {
   type SkillPreviewInput,
   type SkillPreviewResult,
   type SkillRevision,
-  type SkillRevisionId,
   type SkillsChangeInput,
   type SkillsChangeResult,
   type SkillsHistoryInput,
@@ -277,26 +276,15 @@ const make = Effect.gen(function* () {
   });
 
   const conflictView = (conflict: SkillStore.Conflict) => {
-    const state = store.state();
-    const item = state.items[conflict.itemId];
-    const theirs = history.get(conflict.revisionId);
-    const ours = item === undefined || item.deleted ? undefined : history.list(conflict.itemId)[0];
+    const { items, computers } = store.state();
     return {
       id: conflict.id,
       itemId: conflict.itemId,
-      kind: item?.kind ?? ("skill" as const),
-      name: item?.name ?? conflict.name,
+      name: items[conflict.itemId]?.name ?? conflict.name,
       environmentId: conflict.environmentId,
-      computer: state.computers[conflict.environmentId]?.label ?? conflict.environmentId,
+      computer: computers[conflict.environmentId]?.label ?? conflict.environmentId,
       at: conflict.at,
-      homeRevisionId: ours?.revision.id ?? null,
-      theirRevisionId: conflict.revisionId,
-      files: [
-        ...new Set([
-          ...Object.keys(ours?.fileHashes ?? {}),
-          ...Object.keys(theirs?.fileHashes ?? {}),
-        ]),
-      ].filter((file) => ours?.fileHashes[file] !== theirs?.fileHashes[file]),
+      revisionId: conflict.revisionId,
     };
   };
 
@@ -327,14 +315,6 @@ const make = Effect.gen(function* () {
           const reported = new Map<string, SkillSyncProblem>(
             computer.problems.map((problem) => [problem.itemId, problem]),
           );
-          for (const conflict of Object.values(state.conflicts)) {
-            if (conflict.environmentId !== environmentId) continue;
-            reported.set(conflict.itemId, {
-              itemId: conflict.itemId,
-              name: state.items[conflict.itemId]?.name ?? conflict.name,
-              state: "conflict",
-            });
-          }
           for (const item of Object.values(state.items)) {
             if (reported.has(item.id)) continue;
             const applied = computer.applied[item.id];
@@ -413,7 +393,7 @@ const make = Effect.gen(function* () {
       }
       const deleted = Object.values(state.items).flatMap((item) => {
         if (!item.deleted || item.kind !== "skill" || item.deletedAt === null) return [];
-        const last = history.list(item.id)[0];
+        const last = history.latest(item.id);
         return last === undefined
           ? []
           : [
@@ -705,82 +685,19 @@ const make = Effect.gen(function* () {
 
   const slug = (text: string) => skillFolderName(text).replace(/[^a-z0-9-]+/g, "-");
 
-  const dropConflict = (id: string) =>
+  const dropConflicts = (settled: (conflict: SkillStore.Conflict) => boolean) =>
     store.update((state) =>
-      state.conflicts[id] === undefined
-        ? state
-        : {
+      Object.values(state.conflicts).some(settled)
+        ? {
             ...state,
             conflicts: Object.fromEntries(
-              Object.entries(state.conflicts).filter(([key]) => key !== id),
+              Object.entries(state.conflicts).filter(([, conflict]) => !settled(conflict)),
             ),
-          },
+          }
+        : state,
     );
 
-  const resolveConflict = Effect.fnUntraced(function* (
-    conflictId: string,
-    choice: "home" | "computer" | "both",
-  ) {
-    const conflict = store.state().conflicts[conflictId];
-    const item = conflict === undefined ? undefined : store.state().items[conflict.itemId];
-    if (conflict === undefined || item === undefined) {
-      return yield* fail("notFound", "That conflict was already settled.");
-    }
-    if (choice !== "home") {
-      const theirs = yield* history.files(conflict.revisionId);
-      const decodeText = (files: ReadonlyArray<SkillBundleFile>) => {
-        const decoded = Base64.decode(files[0]?.contents ?? "");
-        return decoded._tag === "Success" ? new TextDecoder().decode(decoded.success) : "";
-      };
-      if (choice === "computer") {
-        const revived = item.deleted
-          ? { ...item, name: conflict.name, source: conflict.source }
-          : { ...item, source: conflict.source };
-        yield* restoreConflictFiles(revived, theirs);
-      } else if (item.kind === "instructions") {
-        const ours = Option.getOrElse(yield* store.readText(store.locationOf(item)), () => "");
-        const joined = `${ours.trimEnd()}\n\n${decodeText(theirs).trim()}\n`;
-        yield* restoreConflictFiles(item, [
-          {
-            path: SkillStore.INSTRUCTIONS_FILE,
-            contents: Base64.encode(joined),
-            executable: false,
-          },
-        ]);
-      } else if (item.deleted) {
-        yield* restoreConflictFiles(
-          { ...item, name: conflict.name, source: conflict.source },
-          theirs,
-        );
-      } else {
-        const label = store.state().computers[conflict.environmentId]?.label ?? "copy";
-        const base = `${item.name}-${slug(label)}`.slice(0, 200);
-        const taken = nameTaken(base) || (yield* store.occupants(base, true)).length > 0;
-        const copy = yield* freshItem(taken ? yield* freeName(base) : base, conflict.source);
-        const local = yield* store.put({ item: copy, files: theirs, reason: "created" });
-        yield* commit(copy, local);
-      }
-    }
-    if (choice !== "computer") {
-      yield* store.update((state) => {
-        const computer = state.computers[conflict.environmentId];
-        if (computer === undefined) return state;
-        return {
-          ...state,
-          computers: {
-            ...state.computers,
-            [conflict.environmentId]: {
-              ...computer,
-              discard: { ...computer.discard, [conflict.itemId]: conflict.hash },
-            },
-          },
-        };
-      });
-    }
-    yield* dropConflict(conflictId);
-  });
-
-  const restoreConflictFiles = Effect.fnUntraced(function* (
+  const revive = Effect.fnUntraced(function* (
     item: SkillStore.Item,
     files: ReadonlyArray<SkillBundleFile>,
   ) {
@@ -788,12 +705,12 @@ const make = Effect.gen(function* () {
       item.kind === "skill" && nameTaken(item.name, item.id)
         ? { ...item, name: yield* freeName(item.name) }
         : item;
-    if (item.deleted && item.kind === "skill") {
+    if (item.kind === "skill") {
       for (const occupant of yield* store.occupants(placed.name, true)) {
         yield* store.setAside(occupant, placed.name);
       }
     }
-    const local = yield* store.put({ item: placed, files, reason: "restored" });
+    const local = yield* store.put({ item: placed, files, reason: "edited" });
     yield* commit(placed, local);
   });
 
@@ -938,6 +855,7 @@ const make = Effect.gen(function* () {
           Option.getOrElse(files, () => []),
           "restored",
         );
+        yield* dropConflicts((conflict) => conflict.revisionId === input.revisionId);
         return item.kind === "skill" ? { id: SkillId.make(store.locationOf(item)) } : {};
       }
       case "keepOnlyCopy": {
@@ -1011,7 +929,7 @@ const make = Effect.gen(function* () {
       case "restoreMissing": {
         for (const item of alive()) {
           if (item.kind !== "skill" || !missing.includes(item.name)) continue;
-          const last = history.list(item.id)[0];
+          const last = history.latest(item.id);
           if (last === undefined) continue;
           yield* store.put({
             item,
@@ -1061,8 +979,8 @@ const make = Effect.gen(function* () {
         }));
         return {};
       }
-      case "resolveConflict":
-        yield* resolveConflict(input.conflictId, input.choice);
+      case "dismissConflicts":
+        yield* dropConflicts((conflict) => input.conflictIds.includes(conflict.id));
         return {};
     }
   });
@@ -1298,7 +1216,6 @@ const make = Effect.gen(function* () {
     if (!incoming.deleted && (yield* trees.bundleHash(call.files)) !== incoming.hash) {
       return refused("invalid", `${incoming.name} arrived damaged.`);
     }
-    const conflictId = `${call.environmentId}:${incoming.id}`;
     const head = store.state().items[incoming.id];
     if (observed.settling.has(incoming.id)) return refused("busy", `${incoming.name} is changing.`);
     if (head === undefined) {
@@ -1321,10 +1238,7 @@ const make = Effect.gen(function* () {
     const same =
       head.deleted === incoming.deleted &&
       (incoming.deleted || (head.hash === incoming.hash && head.name === incoming.name));
-    if (same) {
-      yield* dropConflict(conflictId);
-      return { answer: "accepted", item: headOf(head) };
-    }
+    if (same) return { answer: "accepted", item: headOf(head) };
     if (call.baseRevision === head.revision) {
       if (
         !incoming.deleted &&
@@ -1360,16 +1274,21 @@ const make = Effect.gen(function* () {
         yield* commit(item, local);
       }
       yield* store.composeInstructions;
-      yield* dropConflict(conflictId);
       return { answer: "accepted", item: headOf(store.state().items[head.id]!) };
     }
     if (incoming.deleted) return { answer: "conflict" };
-    const existing = store.state().conflicts[conflictId];
-    if (existing?.hash === incoming.hash) return { answer: "conflict" };
+    if (head.deleted) {
+      yield* revive({ ...head, name: incoming.name, source: incoming.source }, call.files);
+      yield* store.composeInstructions;
+      return { answer: "accepted", item: headOf(store.state().items[head.id]!) };
+    }
+    if (store.state().computers[call.environmentId]?.discard[head.id] === incoming.hash) {
+      return { answer: "conflict" };
+    }
     const contents = call.files.find((file) => file.path === "SKILL.md")?.contents ?? "";
     const decoded = Base64.decodeString(contents);
     const recorded = yield* history.record({
-      subject: `conflict:${incoming.id}`,
+      subject: incoming.id,
       name: incoming.name,
       description: decoded._tag === "Success" ? describeSkill(decoded.success).description : "",
       reason: "conflict",
@@ -1392,22 +1311,24 @@ const make = Effect.gen(function* () {
       files: call.files,
     });
     const at = yield* store.now;
+    const id = recorded.revision.id;
     yield* store.update((state) => ({
       ...state,
       conflicts: {
         ...state.conflicts,
-        [conflictId]: {
-          id: conflictId,
+        [id]: {
+          id,
           itemId: incoming.id,
           environmentId: call.environmentId,
           at,
           name: incoming.name,
-          hash: incoming.hash,
-          deleted: false,
-          revisionId: recorded.revision.id as SkillRevisionId,
-          source: incoming.source,
+          revisionId: id,
         },
       },
+    }));
+    yield* patchComputer(call.environmentId, (computer) => ({
+      ...computer,
+      discard: { ...computer.discard, [head.id]: incoming.hash },
     }));
     return { answer: "conflict" };
   });
@@ -1468,13 +1389,6 @@ const make = Effect.gen(function* () {
             generation: current.generation,
             items: Object.values(current.items).map(headOf),
             discard: current.computers[call.environmentId]?.discard ?? {},
-            conflicts: Object.fromEntries(
-              Object.values(current.conflicts).flatMap((conflict) =>
-                conflict.environmentId === call.environmentId
-                  ? [[conflict.itemId, conflict.hash]]
-                  : [],
-              ),
-            ),
           },
         };
       }
@@ -1512,9 +1426,6 @@ const make = Effect.gen(function* () {
               ? applied === undefined
               : applied !== undefined && applied === item?.revision;
           };
-          const waiting = new Set<string>(
-            call.problems.flatMap((entry) => (entry.state === "conflict" ? [entry.itemId] : [])),
-          );
           return {
             ...current,
             computers: {
@@ -1531,14 +1442,6 @@ const make = Effect.gen(function* () {
                 ),
               },
             },
-            conflicts: Object.fromEntries(
-              Object.entries(current.conflicts).filter(
-                ([, conflict]) =>
-                  conflict.environmentId !== call.environmentId ||
-                  waiting.has(conflict.itemId) ||
-                  !caughtUp(conflict.itemId),
-              ),
-            ),
           };
         });
         yield* store.changed(false);
@@ -1591,9 +1494,6 @@ const make = Effect.gen(function* () {
         if (current.generation !== call.generation) {
           return refused("busy", "The library changed while it was being moved. Try again.");
         }
-        if (Object.keys(current.conflicts).length > 0) {
-          return refused("busy", "Settle the open conflicts before you move the library.");
-        }
         const handover = handoverOf();
         const to = { environmentId: call.environmentId, label: call.label };
         yield* store.update((latest) => ({
@@ -1602,6 +1502,7 @@ const make = Effect.gen(function* () {
           home: to,
           movedTo: to,
           computers: {},
+          conflicts: {},
         }));
         yield* store.changed(true);
         return { answer: "handover", handover };

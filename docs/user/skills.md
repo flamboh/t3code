@@ -31,14 +31,16 @@ after the shared text. T3 Code doesn't touch an agent's instructions file until 
 ## Several computers
 
 Pick one computer as the **home computer**. An always-on one works best. Then add the others under
-**Computers**. Before a computer syncs for the first time, you see what will be added, what will be
+**Sync**, one at a time or all together. Before a computer syncs for the first time, you see what will be added, what will be
 replaced and which skills contain scripts.
 
 - Adding a computer links it to the home computer with full access, because skills can contain
   scripts that agents run.
 - You can edit from any device. A change goes to the home computer, then to the others. Computers
   that are asleep catch up when they wake.
-- If a skill changed in two places, nothing is overwritten. Open it and keep one version or both.
+- If a skill is edited in two places before they sync, the home computer's version wins. The other
+  one goes to **History**, and T3 Code tells you, so you can switch to it.
+- If a skill is deleted in one place and edited in another, the edited skill stays.
 - Replaced copies stay in **Recently deleted** on that computer.
 - A computer can leave at any time and keeps its skills. You can also make another computer the home
   computer; computers that are offline then need linking to the new one.
