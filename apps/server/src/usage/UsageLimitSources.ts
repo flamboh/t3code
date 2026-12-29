@@ -1,16 +1,18 @@
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
-  DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL,
   HttpQuotaResponse,
   UsageLimitSourceError,
   type UsageLimitSourceConsumeResetCreditInput,
   type ProviderConsumeResetCreditResult,
-  type ProviderDriverKind,
-  type ServerSettings,
-  UsageLimitSourceConfig,
-  settingsSecretLiteral,
-  type UsageLimitSourceId,
   type UsageLimitSourceSnapshot,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerUsageLimits";
+import {
+  DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL,
+  UsageLimitSourceConfig,
+  type ServerSettings,
+} from "@t3tools/contracts/settings";
+import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
+import type { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import { hubRoutes, windowLimitsModel } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
@@ -25,7 +27,10 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as HttpClientError from "effect/http/HttpClientError";
-import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
@@ -457,18 +462,24 @@ export function hubRouteOpen(
   return sources
     .flatMap((source) => source.accounts)
     .filter(routes)
-    .some(
-      ({ usageLimits }) =>
+    .some(({ driver: accountDriver, usageLimits }) => {
+      // Claude's monthly spend cap covers extra usage when the account has plan windows.
+      const hasClaudePlanWindows =
+        accountDriver === "claudeAgent" &&
+        usageLimits.windows.some(({ id }) => id === "five_hour" || id === "seven_day");
+      return (
         !usageLimits.unavailable &&
         usageLimits.windows.length > 0 &&
         Date.parse(usageLimits.checkedAt) > since &&
         !usageLimits.windows.some(
           (window) =>
             window.usedPercent >= 100 &&
+            !(hasClaudePlanWindows && window.id === "monthly_spend") &&
             windowLimitsModel(window, model) &&
             !(Date.parse(window.resetsAt ?? "") <= now),
-        ),
-    );
+        )
+      );
+    });
 }
 
 export class UsageLimitResetFallback extends Context.Reference<{

@@ -1,11 +1,8 @@
-import type {
-  OrchestrationV2TurnItem,
-  ProviderInstanceId,
-  RunAttemptId,
-  ServerProvider,
-  ServerProviderUsageWindow,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { RunAttemptId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import {
   type UsageReport,
@@ -56,6 +53,7 @@ const pressureCodes = new Set([
   "api_error_529",
   "overloaded",
   "rate_limit",
+  "provider.rate-limit",
 ]);
 
 type LimitSignal =
@@ -166,8 +164,8 @@ interface QuotaHold {
   readonly candidateUntil?: number;
   /** A full usage report showed the limit, not just a failed turn. */
   readonly confirmed?: true;
-  /** The model whose failure set an account hold, to find its hub routes. */
-  readonly failedModel?: string;
+  /** Every model that failed under this hold, to find their hub routes. */
+  readonly failedModels?: ReadonlySet<string | undefined>;
   readonly auth: ServerProvider["auth"] | undefined;
   readonly at: number;
   readonly reset: number;
@@ -223,7 +221,7 @@ function reconcileQuota(
   reports: readonly UsageReport[],
   now: number,
 ): QuotaHold | undefined {
-  const { model } = hold;
+  const { model, failedModels } = hold;
   let next: QuotaHold | undefined = hold;
   let confirmedAt = hold.at;
   for (const provider of reports) {
@@ -268,8 +266,9 @@ function reconcileQuota(
       auth,
       reset,
       ...(model !== undefined && { model: typeof model === "string" ? model : window }),
+      ...(failedModels && { failedModels }),
       // A partial update can extend a confirmed limit without confirming the new one.
-      ...((confirmed || next?.confirmed) && { confirmed: true }),
+      ...((confirmed || (next?.confirmed && next.reset > now)) && { confirmed: true }),
     };
   }
   return next;
@@ -702,13 +701,13 @@ const make = Effect.gen(function* () {
             const open = (hold: QuotaHold, model: string | undefined) =>
               UsageLimitSources.hubRouteOpen(routed, provider.driver, model ?? null, hold.at, now);
             const { quota } = account;
-            if (quota && typeof quota.model !== "object" && open(quota, quota.failedModel)) {
+            if (quota?.failedModels?.values().every((model) => open(quota, model))) {
               delete account.quota;
               account.pressure = transition(account.pressure, now, { type: "quota-opened" });
               changed = true;
             }
             for (const [id, hold] of account.modelResets) {
-              if (typeof hold.model !== "string" || !open(hold, hold.model)) continue;
+              if (!hold.failedModels?.values().every((model) => open(hold, model))) continue;
               account.modelResets.delete(id);
               limit(account, now);
               changed = true;
@@ -1002,7 +1001,6 @@ const make = Effect.gen(function* () {
       const hold: QuotaHold = {
         ...(restoring && { candidateUntil: reset }),
         ...(awaitingProbe && { probeUntil: Math.min(reset || Infinity, now + OBSERVATION_MS) }),
-        ...(observedModel && { failedModel: observedModel }),
         auth: restoring ? undefined : auth,
         at,
         reset: restoring ? 0 : reset,
@@ -1011,25 +1009,50 @@ const make = Effect.gen(function* () {
         const { model, resetAt, windowId } = modelCooldown;
         const end = Date.parse(resetAt);
         const id = windowId ?? model;
-        const existing = account.modelResets.get(id);
-        if (end > Math.max(now, existing?.reset ?? 0))
-          account.modelResets.set(id, { model: windowId ? { id } : model, reset: end, at, auth });
-        // A later failure keeps the hold newer than turns that started before it.
-        else if (existing && at > existing.at) account.modelResets.set(id, { ...existing, at });
+        const held = account.modelResets.get(id);
+        const existing = held && held.reset > now ? held : undefined;
+        const failedModels = new Set(existing?.failedModels).add(model);
+        if (end > (existing?.reset ?? now))
+          account.modelResets.set(id, {
+            model: windowId ? { id } : model,
+            failedModels,
+            reset: end,
+            at,
+            auth,
+          });
+        else if (existing)
+          account.modelResets.set(id, {
+            ...existing,
+            ...(end > now && { failedModels }),
+            // A later failure keeps the hold newer than turns that started before it.
+            at: Math.max(existing.at, at),
+          });
       }
       if (current) reconcileModels(account, current, now, at);
       if (!checkQuota) return yield* signal;
       const quota = current ? reconcileQuota(hold, current, now) : hold;
       if (quota) {
-        const previous = account.quota;
+        // The launcher may not have dropped an expired hold yet.
+        const previous =
+          account.quota?.reset && account.quota.reset <= now ? undefined : account.quota;
+        const failedModels = new Set(previous?.failedModels).add(observedModel);
         if (!previous || quota.reset > previous.reset)
-          account.quota =
-            previous?.confirmed && previous.reset > now ? { ...quota, confirmed: true } : quota;
-        else if (previous.reset && quota.at > previous.at)
-          account.quota = { ...previous, at: quota.at };
-        else if (!previous.reset && !quota.reset) {
+          account.quota = {
+            ...quota,
+            failedModels,
+            ...(previous?.confirmed && { confirmed: true }),
+          };
+        else if (previous.reset)
+          account.quota = {
+            ...previous,
+            failedModels,
+            at: Math.max(previous.at, quota.at),
+            ...(quota.confirmed && { confirmed: true }),
+          };
+        else {
           account.quota = {
             ...(previous.at > quota.at ? previous : quota),
+            failedModels,
             ...(restoring &&
               previous.candidateUntil !== undefined && {
                 candidateUntil: Math.max(previous.candidateUntil, reset),

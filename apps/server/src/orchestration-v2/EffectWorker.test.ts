@@ -3,21 +3,27 @@ import {
   CheckpointId,
   CheckpointScopeId,
   CommandId,
-  ProviderDriverKind,
-  ProviderInstanceId,
+  MessageId,
+  ProjectId,
+  ProviderSessionId,
   ProviderThreadId,
+  ProviderTurnId,
   RunAttemptId,
   RunId,
-  type ServerProvider,
-  type ServerProviderUsageLimits,
-  type ServerProviderUsageWindow,
-  UsageLimitSourceId,
-  type UsageLimitSourceSnapshot,
   ThreadId,
   TurnItemId,
-  VcsProcessExitError,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type {
+  ServerProviderUsageLimits,
+  ServerProviderUsageWindow,
+  UsageLimitSourceSnapshot,
+} from "@t3tools/contracts/providerUsageLimits";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
+import { VcsProcessExitError } from "@t3tools/contracts/vcs";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { applyUsageLimitsUpdate } from "@t3tools/provider-core/server/usageLimits";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -29,6 +35,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
@@ -45,13 +52,18 @@ import * as CheckpointService from "./CheckpointService.ts";
 import * as DelegateLaunches from "./DelegateLaunches.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
-import { makePersistenceLayers } from "../../testkit/PersistenceFixtures.ts";
+import {
+  type CapturedTurn,
+  makeCapturingCodexAdapter,
+} from "../../testkit/CapturingCodexAdapter.ts";
+import { makePersistenceLayers } from "../../testkit/PersistenceLayers.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 
 const threadId = ThreadId.make("thread:effect-worker-restart");
@@ -62,6 +74,7 @@ const { layerAll: layerPersistence } = makePersistenceLayers();
 function makeExecutorLayer(input: {
   readonly continueAfterRestart?: boolean;
   readonly rollback?: CheckpointRollbackService.CheckpointRollbackServiceV2Shape["execute"];
+  readonly steer?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["steer"];
   readonly decorateThreads: (
     threads: ThreadManagementService.ThreadManagementService["Service"],
   ) => ThreadManagementService.ThreadManagementService["Service"];
@@ -89,7 +102,14 @@ function makeExecutorLayer(input: {
     ServerSettings.layerTest(
       input.continueAfterRestart === true ? { continueThreadsAfterServerUpdate: true } : {},
     ),
-    ProviderTurnControlService.layer.pipe(
+    Layer.effect(
+      ProviderTurnControlService.ProviderTurnControlServiceV2,
+      Effect.map(ProviderTurnControlService.ProviderTurnControlServiceV2, (control) => ({
+        ...control,
+        ...(input.steer === undefined ? {} : { steer: input.steer }),
+      })),
+    ).pipe(
+      Layer.provide(ProviderTurnControlService.layer),
       Layer.provide(McpAppModelContext.layer.pipe(Layer.provide(layerDatabase))),
       Layer.provide(baseRuntime),
     ),
@@ -198,6 +218,63 @@ it.effect(
     ),
 );
 
+/**
+ * Reports that a turn on `model` ran out of usage, and returns when it failed.
+ * With `windowId`, only that window's models are limited.
+ */
+const hitUsageLimit = Effect.fnUntraced(function* (
+  instanceId: ProviderInstanceId,
+  model: string,
+  resetsInHours: number,
+  options: { readonly windowId?: string | undefined; readonly failedAt?: DateTime.Utc } = {},
+) {
+  const { windowId } = options;
+  const launches = yield* DelegateLaunches.DelegateLaunches;
+  const failedAt = options.failedAt ?? (yield* DateTime.now);
+  const resetAt = DateTime.formatIso(DateTime.add(failedAt, { hours: resetsInHours }));
+  yield* launches.observe(
+    instanceId,
+    {
+      id: TurnItemId.make(`usage-limit-${DateTime.toEpochMillis(failedAt)}`),
+      providerThreadId,
+      startedAt: failedAt,
+      updatedAt: failedAt,
+      status: "failed",
+      failure: {
+        class: "usage_limit",
+        code: "usageLimitExceeded",
+        message: "You've hit your usage limit.",
+        retryable: false,
+        resetAt,
+      },
+    },
+    {
+      timedRetries: new Map(),
+      model,
+      modelCooldown: windowId ? { model, resetAt, windowId } : undefined,
+    },
+  );
+  yield* TestClock.adjust(1);
+  return DateTime.toEpochMillis(failedAt);
+});
+
+/** Queues a delegate launch. The fiber ends when the launch is admitted. */
+const queueDelegate = (instanceId: ProviderInstanceId, model: string, attempt: string) =>
+  DelegateLaunches.DelegateLaunches.pipe(
+    Effect.flatMap((launches) =>
+      launches.acquire(
+        instanceId,
+        threadId,
+        RunAttemptId.make(attempt),
+        { capacity: 1, release: Effect.void },
+        model,
+      ),
+    ),
+    Effect.flatMap((admission) => admission.valid),
+    Effect.scoped,
+    Effect.forkScoped,
+  );
+
 it.effect(
   "a newer foreground success on another model releases a failure-only quota hold, not a reported one",
   () =>
@@ -255,43 +332,8 @@ it.effect(
       );
       yield* Effect.gen(function* () {
         const launches = yield* DelegateLaunches.DelegateLaunches;
-        const limitHit = Effect.gen(function* () {
-          const failedAt = yield* DateTime.now;
-          yield* launches.observe(
-            instanceId,
-            {
-              id: TurnItemId.make(`usage-limit-${DateTime.toEpochMillis(failedAt)}`),
-              providerThreadId,
-              startedAt: failedAt,
-              updatedAt: failedAt,
-              status: "failed",
-              failure: {
-                class: "usage_limit",
-                code: "usageLimitExceeded",
-                message: "You've hit your usage limit.",
-                retryable: false,
-                resetAt: DateTime.formatIso(DateTime.add(failedAt, { hours: 1 })),
-              },
-            },
-            { timedRetries: new Map(), model: "gpt-main" },
-          );
-          yield* TestClock.adjust(1);
-          return DateTime.toEpochMillis(failedAt);
-        });
-        const delegate = (attempt: string) =>
-          launches
-            .acquire(
-              instanceId,
-              threadId,
-              RunAttemptId.make(attempt),
-              { capacity: 1, release: Effect.void },
-              "gpt-main",
-            )
-            .pipe(
-              Effect.flatMap((admission) => admission.valid),
-              Effect.scoped,
-              Effect.forkScoped,
-            );
+        const limitHit = hitUsageLimit(instanceId, "gpt-main", 1);
+        const delegate = (attempt: string) => queueDelegate(instanceId, "gpt-main", attempt);
         const succeed = (attempt: string, startedAt: number) =>
           launches
             .finish(RunAttemptId.make(attempt), true, {
@@ -321,138 +363,269 @@ it.effect(
         assert.isUndefined(afterReport.pollUnsafe());
         yield* report(window("session", 0, session), window("weekly", 0, weekly));
         assert.isTrue(yield* Fiber.join(afterReport));
+
+        const failedBeforeReport = yield* DateTime.now;
+        yield* TestClock.adjust(1);
+        yield* report(window("session", 100, DateTime.add(failedBeforeReport, { minutes: 30 })));
+        // Reaches the hold right at its reset, before the launcher drops it.
+        const extension = yield* update(
+          window("session", 100, DateTime.add(failedBeforeReport, { hours: 5 })),
+        ).pipe(Effect.delay("1 hour"), Effect.forkScoped({ startImmediately: true }));
+        yield* limitHit;
+        // Older than the report, so the report confirms the hold above.
+        yield* hitUsageLimit(instanceId, "gpt-main", 1, { failedAt: failedBeforeReport });
+        const afterExtension = yield* delegate("after-extension");
+        yield* succeed("spark-before-reset", DateTime.toEpochMillis(yield* DateTime.now));
+        yield* TestClock.adjust("1 hour");
+        yield* Fiber.join(extension);
+        assert.isUndefined(afterExtension.pollUnsafe());
+        // The report confirmed only the limit that just ended.
+        yield* succeed("spark-after-reset", DateTime.toEpochMillis(yield* DateTime.now));
+        assert.isDefined(afterExtension.pollUnsafe());
+        assert.isTrue(yield* Fiber.join(afterExtension));
       }).pipe(Effect.provide(layer));
     }),
 );
 
-it.effect("a hub refill releases a held model before the reset it reported", () =>
-  Effect.gen(function* () {
-    const instanceId = ProviderInstanceId.make("codex-hub");
-    const endpoint = "http://hub.test";
-    const driver = ProviderDriverKind.make("codex");
-    const instance = {
-      instanceId,
-      driverKind: driver,
-      snapshot: {
-        getSnapshot: Effect.succeed({
-          instanceId,
-          driver,
-          enabled: true,
-          installed: true,
-          version: null,
-          status: "ready",
-          auth: { status: "authenticated", type: "customEndpoint", endpoint },
-          checkedAt: DateTime.formatIso(yield* DateTime.now),
-          models: [],
-          slashCommands: [],
-          skills: [],
-        } satisfies ServerProvider),
-      },
-    } as unknown as ProviderInstance;
-    const hubChanges = yield* PubSub.unbounded<ReadonlyArray<UsageLimitSourceSnapshot>>();
-    const hub = (usedPercent: number, resetsAt: DateTime.Utc) =>
-      Effect.gen(function* () {
-        const checkedAt = DateTime.formatIso(yield* DateTime.now);
-        yield* PubSub.publish(hubChanges, [
+it.effect.each([
+  { hold: "account", models: ["sonnet", "opus", "haiku"], windowId: undefined },
+  {
+    hold: "model window",
+    models: ["claude-opus-4-6", "claude-opus-5-6", "claude-opus-4-8"],
+    windowId: "seven_day_opus",
+  },
+] as const)(
+  "a hub refill of every failed model releases their $hold hold before its reset",
+  ({ models: [lapsed, first, second], windowId }) =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("claude-hub");
+      const endpoint = "http://hub.test";
+      const driver = ProviderDriverKind.make("claudeAgent");
+      const provider = {
+        instanceId,
+        driver,
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated", type: "customEndpoint", endpoint },
+        checkedAt: DateTime.formatIso(yield* DateTime.now),
+        models: [],
+        slashCommands: [],
+        skills: [],
+      } satisfies ServerProvider;
+      const instance = {
+        instanceId,
+        driverKind: driver,
+        snapshot: { getSnapshot: Effect.succeed(provider) },
+      } as unknown as ProviderInstance;
+      const reportChanges = yield* PubSub.unbounded<ReadonlyArray<ServerProvider>>();
+      const hubChanges = yield* PubSub.unbounded<ReadonlyArray<UsageLimitSourceSnapshot>>();
+      const weekly = (
+        now: DateTime.Utc,
+        usedPercent: number,
+        resetsInHours: number,
+      ): ServerProviderUsageLimits => ({
+        checkedAt: DateTime.formatIso(now),
+        windows: [
           {
-            id: UsageLimitSourceId.make("hub"),
-            kind: "cliproxy",
-            label: "hub",
-            origin: endpoint,
-            checkedAt,
-            accounts: [
-              {
-                id: "pooled",
-                driver,
-                models: ["gpt-a"],
-                usageLimits: {
-                  checkedAt,
-                  windows: [
-                    {
-                      id: "weekly",
-                      kind: "weekly",
-                      label: "Weekly",
-                      usedPercent,
-                      resetsAt: DateTime.formatIso(resetsAt),
-                    },
-                  ],
-                },
-              },
-            ],
+            id: windowId ?? "seven_day",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent,
+            resetsAt: DateTime.formatIso(DateTime.add(now, { hours: resetsInHours })),
           },
-        ]);
-        yield* TestClock.adjust(1);
+        ],
       });
-    const layer = DelegateLaunches.layer.pipe(
-      Layer.provide(
-        Layer.merge(
-          Layer.effect(
-            ProviderInstanceRegistry.ProviderInstanceRegistry,
-            Effect.map(PubSub.unbounded<void>(), (changes) =>
-              ProviderInstanceRegistry.ProviderInstanceRegistry.of({
-                getInstance: () => Effect.succeed(instance),
-                listInstances: Effect.succeed([instance]),
-                listUnavailable: Effect.succeed([]),
-                streamChanges: Stream.fromPubSub(changes),
-                subscribeChanges: PubSub.subscribe(changes),
+      // `lapsed` stays spent, so a hold that still lists it never opens.
+      const hub = (used: Readonly<Record<string, number>>) =>
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          yield* PubSub.publish(hubChanges, [
+            {
+              id: UsageLimitSourceId.make("hub"),
+              kind: "cliproxy",
+              label: "hub",
+              origin: endpoint,
+              checkedAt: DateTime.formatIso(now),
+              accounts: Object.entries({ [lapsed]: 100, ...used }).map(([model, usedPercent]) => ({
+                id: `serves-${model}`,
+                driver,
+                models: [model],
+                usageLimits: weekly(now, usedPercent, 3),
+              })),
+            },
+          ]);
+          yield* TestClock.adjust(1);
+        });
+      const layer = DelegateLaunches.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.effect(
+              ProviderInstanceRegistry.ProviderInstanceRegistry,
+              Effect.map(PubSub.unbounded<void>(), (changes) =>
+                ProviderInstanceRegistry.ProviderInstanceRegistry.of({
+                  getInstance: () => Effect.succeed(instance),
+                  listInstances: Effect.succeed([instance]),
+                  listUnavailable: Effect.succeed([]),
+                  streamChanges: Stream.fromPubSub(changes),
+                  subscribeChanges: PubSub.subscribe(changes),
+                }),
+              ),
+            ),
+            Layer.succeed(ProviderRegistry.ProviderRegistry, {
+              getProviders: Effect.succeed([]),
+              streamChanges: Stream.fromPubSub(reportChanges),
+            } as unknown as ProviderRegistry.ProviderRegistry["Service"]),
+            Layer.succeed(
+              UsageLimitSources.UsageLimitSources,
+              UsageLimitSources.UsageLimitSources.of({
+                current: Effect.succeed([]),
+                streamChanges: Stream.fromPubSub(hubChanges),
+                refresh: Effect.void,
+                consumeResetCredit: () => Effect.die("unused"),
               }),
             ),
           ),
-          Layer.succeed(
-            UsageLimitSources.UsageLimitSources,
-            UsageLimitSources.UsageLimitSources.of({
-              current: Effect.succeed([]),
-              streamChanges: Stream.fromPubSub(hubChanges),
-              refresh: Effect.void,
-              consumeResetCredit: () => Effect.die("unused"),
-            }),
-          ),
         ),
-      ),
-    );
-    yield* Effect.gen(function* () {
-      const launches = yield* DelegateLaunches.DelegateLaunches;
-      const failedAt = yield* DateTime.now;
-      const reset = DateTime.add(failedAt, { hours: 3 });
-      yield* launches.observe(
-        instanceId,
-        {
-          id: TurnItemId.make("hub-usage-limit"),
-          providerThreadId,
-          startedAt: failedAt,
-          updatedAt: failedAt,
-          status: "failed",
-          failure: {
-            class: "usage_limit",
-            code: "usageLimitExceeded",
-            message: "You've hit your usage limit.",
-            retryable: false,
-            resetAt: DateTime.formatIso(reset),
-          },
-        },
-        { timedRetries: new Map(), model: "gpt-a" },
       );
-      yield* TestClock.adjust(1);
-      const delegate = yield* launches
-        .acquire(
-          instanceId,
-          threadId,
-          RunAttemptId.make("hub-delegate"),
-          { capacity: 1, release: Effect.void },
-          "gpt-a",
-        )
-        .pipe(
-          Effect.flatMap((admission) => admission.valid),
-          Effect.scoped,
-          Effect.forkScoped,
+      yield* Effect.gen(function* () {
+        // Fails right at the reset of the hold below, before the launcher drops it.
+        const renewal = yield* hitUsageLimit(instanceId, first, 3, { windowId }).pipe(
+          Effect.delay("1 hour"),
+          Effect.forkScoped({ startImmediately: true }),
         );
-      yield* hub(100, reset);
-      assert.isUndefined(delegate.pollUnsafe());
-      yield* hub(0, reset);
-      assert.isDefined(delegate.pollUnsafe());
-      assert.isTrue(yield* Fiber.join(delegate));
-    }).pipe(Effect.provide(layer));
-  }),
+        yield* hitUsageLimit(instanceId, lapsed, 1, { windowId });
+        yield* TestClock.adjust("1 hour");
+        yield* Fiber.join(renewal);
+        // Resets first, so it joins the hold above instead of replacing it.
+        yield* hitUsageLimit(instanceId, second, 2, { windowId });
+        // A streamed window that resets later replaces the hold.
+        const { checkedAt, windows } = weekly(yield* DateTime.now, 100, 5);
+        const usageLimits = applyUsageLimitsUpdate({
+          previous: undefined,
+          update: { windows },
+          checkedAt,
+        })!;
+        yield* PubSub.publish(reportChanges, [{ ...provider, usageLimits }]);
+        yield* TestClock.adjust(1);
+        const delegate = yield* queueDelegate(instanceId, second, "hub-delegate");
+        yield* hub({ [first]: 100, [second]: 0 });
+        assert.isUndefined(delegate.pollUnsafe());
+        yield* hub({ [first]: 0, [second]: 100 });
+        assert.isUndefined(delegate.pollUnsafe());
+        yield* hub({ [first]: 0, [second]: 0 });
+        assert.isDefined(delegate.pollUnsafe());
+        assert.isTrue(yield* Fiber.join(delegate));
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.effect.each([
+  { limit: "before", released: true },
+  { limit: "after", released: false },
+] as const)(
+  "a goal continuation that succeeds releases a limit hit $limit it started: $released",
+  ({ limit, released }) =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("codex");
+      const driver = ProviderDriverKind.make("codex");
+      const modelSelection = { instanceId, model: "gpt-main" };
+      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+      const submitted = yield* Deferred.make<ProviderAdapter.ProviderAdapterTurnInput>();
+      const codex = makeCapturingCodexAdapter(yield* Ref.make<ReadonlyArray<CapturedTurn>>([]), {
+        response: "unused",
+        modelSelection,
+      });
+      const layer = ProviderReplayHarness.layerWithRegistry(
+        { name: "goal-continuation-limit" },
+        ProviderAdapterRegistry.layerFromAdapters([
+          {
+            ...codex,
+            openSession: (input) =>
+              Effect.map(codex.openSession(input), (session) => ({
+                ...session,
+                events: Stream.fromQueue(events),
+                startTurn: (turn) => Effect.asVoid(Deferred.succeed(submitted, turn)),
+              })),
+          },
+        ]),
+        { runEffectWorker: false },
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("command:goal:create"),
+          threadId,
+          projectId: ProjectId.make("project:goal"),
+          title: "Goal",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("command:goal:send"),
+          threadId,
+          messageId: MessageId.make("message:goal"),
+          text: "/goal Ship it",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+        });
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        yield* worker.drain();
+        const turn = yield* Deferred.await(submitted);
+        yield* TestClock.adjust(1);
+
+        if (limit === "before") yield* hitUsageLimit(instanceId, "gpt-main", 1);
+        const providerTurnId = ProviderTurnId.make("provider-turn:goal-continuation");
+        yield* Queue.offer(events, {
+          type: "provider_turn.updated",
+          driver,
+          providerTurn: {
+            id: providerTurnId,
+            providerThreadId: turn.providerThread.id,
+            nodeId: turn.rootNodeId,
+            runAttemptId: turn.attemptId,
+            nativeTurnRef: null,
+            ordinal: turn.providerTurnOrdinal,
+            status: "running",
+            startedAt: yield* DateTime.now,
+            completedAt: null,
+          },
+        });
+        yield* TestClock.adjust(1);
+        if (limit === "after") yield* hitUsageLimit(instanceId, "gpt-main", 1);
+        const delegate = yield* queueDelegate(instanceId, "gpt-main", "goal-delegate");
+        yield* Queue.offer(events, {
+          type: "turn.terminal",
+          driver,
+          providerThreadId: turn.providerThread.id,
+          providerTurnId,
+          runOrdinal: turn.runOrdinal,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        });
+        yield* orchestrator
+          .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "run.updated" })
+          .pipe(
+            Stream.filter(
+              ({ event }) => event.type === "run.updated" && event.payload.status === "completed",
+            ),
+            Stream.runHead,
+          );
+        yield* TestClock.adjust(1);
+        assert.equal(delegate.pollUnsafe() !== undefined, released);
+      }).pipe(Effect.provide(layer));
+    }),
 );
 
 const lockedIndexMessage =
@@ -566,7 +739,79 @@ it.effect("settles a delegated child once its restart continuation fails for goo
   }),
 );
 
-it.effect("keeps requeueing a failed claim while the database is locked", () =>
+it.effect("a steer never reads every run of the thread", () =>
+  Effect.gen(function* () {
+    const timestamp = DateTime.formatIso(yield* DateTime.now);
+    const providerTurnId = ProviderTurnId.make("provider-turn:steer");
+    const steer: EffectOutbox.OrchestrationEffectV2 = {
+      id: "effect:steer",
+      commandId: CommandId.make("command:steer"),
+      threadId,
+      request: {
+        type: "provider-turn.steer",
+        providerSessionId: ProviderSessionId.make("provider-session:steer"),
+        providerThreadId,
+        providerTurnId,
+        messageId: MessageId.make("message:steer"),
+      },
+      status: "running",
+      attemptCount: 1,
+      availableAt: timestamp,
+      leaseOwner: "test-worker",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      completedAt: null,
+      lastError: null,
+    };
+    const readsAfter = Effect.fnUntraced(function* (
+      outcome: Effect.Effect<void, ProviderTurnControlService.ProviderTurnControlError>,
+    ) {
+      const reads = yield* Ref.make<ReadonlyArray<"every run" | "narrowed">>([]);
+      yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        yield* Effect.exit(executor.execute(steer, { willRetry: true }));
+      }).pipe(
+        Effect.provide(
+          makeExecutorLayer({
+            steer: () => outcome,
+            decorateThreads: (threads) => ({
+              ...threads,
+              getThreadRecords: (id, fields, filter) =>
+                Ref.update(reads, (current) => [
+                  ...current,
+                  fields.some((field) => field === "runs") &&
+                  filter?.runForMessageId === undefined &&
+                  filter?.runIds === undefined
+                    ? ("every run" as const)
+                    : ("narrowed" as const),
+                ]).pipe(Effect.andThen(threads.getThreadRecords(id, fields, filter))),
+            }),
+          }),
+        ),
+      );
+      return yield* Ref.get(reads);
+    });
+
+    const accepted = yield* readsAfter(Effect.void);
+    const turnEnded = yield* readsAfter(
+      Effect.fail(
+        new ProviderTurnControlService.ProviderTurnControlError({
+          threadId,
+          operation: "steer",
+          providerTurnId,
+          turnCompleted: true,
+        }),
+      ),
+    );
+    assert.notInclude(accepted, "every run");
+    assert.notInclude(turnEnded, "every run");
+  }),
+);
+
+it.effect.each([
+  ["locked", new SqlError.LockTimeoutError({ cause: null })],
+  ["full", SqlError.classifySqliteError({ errcode: 13, errno: 13 })],
+] as const)("keeps requeueing a failed claim while the database is %s", ([state, reason]) =>
   Effect.gen(function* () {
     const outbox = yield* EffectOutbox.EffectOutboxV2;
     const effectId = "effect:worker-requeue-lock-timeout";
@@ -594,9 +839,7 @@ it.effect("keeps requeueing a failed claim while the database is locked", () =>
               return yield* new EffectOutbox.EffectOutboxError({
                 operation: "retry",
                 effectId,
-                cause: new SqlError.SqlError({
-                  reason: new SqlError.LockTimeoutError({ cause: null }),
-                }),
+                cause: new SqlError.SqlError({ reason }),
               });
             }
             const result = yield* outbox.retry(input);
@@ -613,7 +856,7 @@ it.effect("keeps requeueing a failed claim while the database is locked", () =>
             new EffectWorker.OrchestrationEffectExecutionError({
               effectId,
               effectType: "provider-runtime.continue",
-              cause: "simulated database is locked",
+              cause: `simulated database is ${state}`,
             }),
           ),
       }),
