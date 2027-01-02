@@ -6,7 +6,10 @@ import {
   INDEFINITE_SNOOZE_UNTIL,
   type SnoozePresetSetting,
 } from "@t3tools/contracts/settings";
-import { limitResumePending } from "@t3tools/shared/orchestrationV2ThreadError";
+import {
+  limitResumeDeadlineMs,
+  limitResumePending,
+} from "@t3tools/shared/orchestrationV2ThreadError";
 
 import type { EnvironmentThreadShell, PendingSubagentRequest, ThreadRunSummary } from "./models.ts";
 import { mSource, msg, plural, part } from "gt-i18n";
@@ -90,6 +93,17 @@ export interface ThreadSnoozeShell extends QueuedThreadShell {
   readonly pendingUserInputAt?: string | null;
   readonly pendingSubagentRequest?: PendingSubagentRequest | null;
   readonly pendingGuestMessageCount?: number;
+}
+
+export type SnoozeClockThread = Partial<Pick<ThreadSnoozeShell, "snoozedUntil" | "limitRecovery">>;
+
+export function snoozeDeadlinesMs(thread: SnoozeClockThread | null): number[] {
+  if (thread?.snoozedUntil == null) return [];
+  const resumeDeadlineMs = limitResumeDeadlineMs(thread.limitRecovery);
+  return [
+    Date.parse(thread.snoozedUntil),
+    ...(resumeDeadlineMs === null ? [] : [resumeDeadlineMs]),
+  ].filter(Number.isFinite);
 }
 
 function pendingQuestionAt(shell: ThreadSnoozeShell): string | null {
